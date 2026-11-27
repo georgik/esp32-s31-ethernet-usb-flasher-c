@@ -153,14 +153,6 @@ breathing / colour animations never have to be coordinated from the flash worker
 Brightness is kept very low (`LED_BRIGHT_MAX` ≈ 5% of full); the operational green
 was additionally dimmed because the green LED chip is much brighter than red/blue.
 
-## How this relates to the Rust flasher
-
-This C port is a **reference implementation** of the S31→C3 flashing path that
-previously lived in Rust (`spi-slave`'s `flasher.rs` / `usb_monitor.rs`). The
-point of having both is diagnostic: if this C reference flashes the C3
-successfully while the Rust port hangs, the bug is in the Rust USB transport; if
-it hangs the same way, the bug is in the S31 USB host transport.
-
 ## License
 
 Apache-2.0. The vendored `esp-serial-flasher` component retains its own
