@@ -1,0 +1,9 @@
+# This file was generated using idf.py save-defconfig or menuconfig [D] key. It can be edited manually.
+# Espressif IoT Development Framework (ESP-IDF) 6.2.0 Project Minimal Configuration
+#
+# default:
+CONFIG_IDF_TARGET="esp32s31"
+CONFIG_HTTPD_WS_SUPPORT=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_250M=y
+CONFIG_SERIAL_FLASHER_PORT_USB_CDC_ACM=y

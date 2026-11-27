@@ -1,0 +1,1084 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Cluster-comms for the S31 -> C3 flasher.
+ *
+ * The standalone flasher is invisible to the espbrew cluster unless it relays
+ * its logs out over the board's Gigabit Ethernet.  This component wires up the
+ * S31 coreboard Ethernet (RGMII EMAC + Generic PHY + DHCP) and serves the
+ * flasher's progress over an embedded esp_http_server:
+ *
+ *   /        index + link / IP status
+ *   /logs    the S31's own esp_log output, captured via esp_log_set_vprintf
+ *   /c3logs  the C3's serial output, relayed over the USB CDC-ACM link
+ *
+ * This is what lets an operator watch the esp-serial-flasher C path
+ * (connect -> SYNC -> flash) from the cluster while it runs on real S31 HW.
+ */
+
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <stdlib.h>
+#include <inttypes.h>
+
+#include "esp_log.h"
+#include "esp_check.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_eth.h"
+#include "esp_http_server.h"
+#include "esp_psram.h"      /* PSRAM staging for uploaded firmware */
+#include "esp_heap_caps.h"  /* heap_caps_get_free_heap_size: free PSRAM specifically */
+#include "esp_rom_sys.h"   /* esp_rom_printf: raw UART, bypasses esp_log_set_vprintf */
+#include "flasher_net.h"   /* public cluster-API declarations */
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "freertos/queue.h"
+
+static const char *TAG = "flasher_net";
+
+/* Optional application hook fired once the Ethernet DHCP lease is obtained
+ * (see the IP_EVENT_ETH_GOT_IP handler).  Used, for example, to flip the
+ * onboard status LED to "operational". */
+static void (*s_ip_hook)(void) = NULL;
+
+/* ─── S31 coreboard RGMII / MDIO pinmap ──────────────────────────────────── */
+/* Source of truth: esp32-s31-coreboard/src/ethernet.rs (rgmii_pins!). */
+#define ETH_RX_CLK_GPIO   14   /* RX_CLK  */
+#define ETH_TX_CLK_GPIO   13   /* TX_CLK  */
+#define ETH_RX_CTL_GPIO   15   /* RX_CTL  */
+#define ETH_TX_CTL_GPIO   12   /* TX_CTL  */
+#define ETH_RXD0_GPIO     19   /* RXD0    */
+#define ETH_RXD1_GPIO     18   /* RXD1    */
+#define ETH_RXD2_GPIO     17   /* RXD2    */
+#define ETH_RXD3_GPIO     16   /* RXD3    */
+#define ETH_TXD0_GPIO      8   /* TXD0    */
+#define ETH_TXD1_GPIO      9   /* TXD1    */
+#define ETH_TXD2_GPIO     10   /* TXD2    */
+#define ETH_TXD3_GPIO     11   /* TXD3    */
+#define ETH_MDC_GPIO       5   /* MDC     */
+#define ETH_MDIO_GPIO      6   /* MDIO    */
+#define ETH_PHY_RST_GPIO   7   /* PHY reset, active low */
+
+/* Ring-buffer capacity for the two relayed log streams. */
+#define LOG_RING_SIZE   (64 * 1024)
+
+/* Forward */
+static int  log_vprintf(const char *fmt, va_list args);
+static esp_err_t httpd_handler_logs(httpd_req_t *r);
+static esp_err_t httpd_handler_c3logs(httpd_req_t *r);
+static esp_err_t httpd_handler_index(httpd_req_t *r);
+static esp_err_t httpd_handler_devices(httpd_req_t *r);
+static esp_err_t httpd_handler_upload(httpd_req_t *r);
+static esp_err_t httpd_handler_submit(httpd_req_t *r);
+static esp_err_t httpd_handler_progress(httpd_req_t *r);
+static bool progress_uri_match(const char *reference_uri, const char *uri, size_t len);
+
+/* ─── S31 log ring buffer (served by /logs) ─────────────────────────────── */
+static uint8_t  s_s31_ring[LOG_RING_SIZE];
+static size_t   s_s31_head;
+static size_t   s_s31_count;
+static SemaphoreHandle_t s_s31_mutex;
+
+/* ─── C3 serial ring buffer (served by /c3logs) ──────────────────────────── */
+static uint8_t  s_c3_ring[LOG_RING_SIZE];
+static size_t   s_c3_head;
+static size_t   s_c3_count;
+static SemaphoreHandle_t s_c3_mutex;
+
+/* ─── espbrew cluster flash API ──────────────────────────────────────────── */
+/*
+ * The espbrew Go client drives the flasher over Ethernet: it lists devices,
+ * uploads a firmware image (multipart), submits a flash job, then streams
+ * progress over a WebSocket.  This section implements that API so the C port
+ * is a second, independent reference implementation next to the Rust
+ * `spi-slave` cluster node.
+ *
+ *   GET  /api/v1/devices            -> JSON device list
+ *   POST /api/v1/flash/upload       -> stage firmware in PSRAM, {file_id,size}
+ *   POST /api/v1/flash              -> queue a flash job, {job_id,status,...}
+ *   GET  /api/v1/flash/{job_id}/progress -> WebSocket progress stream
+ *
+ * The actual flashing runs in an application flash-worker task that pulls jobs
+ * off `s_job_queue`, flashes the staged firmware onto the C3 over USB, and
+ * reports progress through the flash state below.
+ */
+
+#define MAX_UPLOADS   8      /* staged firmware slots                    */
+#define JOB_QUEUE_LEN 8      /* queued flash jobs                        */
+#define JOB_ID_LEN    32
+
+/* Staged firmware image (held in PSRAM). */
+typedef struct {
+    char     file_id[JOB_ID_LEN];
+    uint8_t *data;   /* esp_psram_malloc'd, or NULL                    */
+    size_t   size;
+} upload_t;
+
+static upload_t       s_uploads[MAX_UPLOADS];
+static uint8_t        s_upload_count;
+static SemaphoreHandle_t s_upload_mutex;
+static uint32_t       s_job_counter;
+
+/* Flash job queue shared with the application flash-worker task. */
+static QueueHandle_t  s_job_queue;
+
+/* Flash progress state, relayed to the WebSocket progress endpoint. */
+typedef enum {
+    FS_IDLE = 0,
+    FS_CONNECTING,
+    FS_RUNNING,
+    FS_COMPLETED,
+    FS_FAILED,
+} flash_status_t;
+
+static SemaphoreHandle_t s_flash_mutex;
+static flash_status_t    s_flash_status;
+static uint32_t          s_flash_progress;
+static char              s_flash_error[128];
+
+/* ─── helpers ────────────────────────────────────────────────────────────── */
+
+static void ring_append(uint8_t *ring, size_t *head, size_t *count,
+                        const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; ++i) {
+        ring[*head] = data[i];
+        *head = (*head + 1) % LOG_RING_SIZE;
+        if (*count < LOG_RING_SIZE) {
+            (*count)++;
+        }
+    }
+}
+
+/*
+ * Redirect esp_log output into the S31 ring buffer, then forward to the UART
+ * so the local serial monitor keeps working too.  We format into a local
+ * buffer with vsnprintf (reentrant-ish) and copy the result into the ring.
+ */
+static int log_vprintf(const char *fmt, va_list args)
+{
+    char tmp[512];
+    va_list args_copy;
+    va_copy(args_copy, args);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, args_copy);
+    va_end(args_copy);
+
+    if (n > 0) {
+        size_t to_write = (size_t)MIN(n, (int)sizeof(tmp) - 1);
+        /* Echo to the raw UART too: after esp_log_set_vprintf() all ESP_LOG*
+         * output is redirected into the ring buffer (served by /logs), which
+         * silences the serial monitor.  esp_rom_printf() bypasses esp_log so a
+         * human watching the UART still sees the heartbeat and flash progress. */
+        esp_rom_printf("%s\n", tmp);
+        if (xSemaphoreTake(s_s31_mutex, portMAX_DELAY) == pdTRUE) {
+            ring_append(s_s31_ring, &s_s31_head, &s_s31_count,
+                        (const uint8_t *)tmp, to_write);
+            xSemaphoreGive(s_s31_mutex);
+        }
+        return (int)to_write;
+    }
+    return n;
+}
+
+/* ─── Ethernet ───────────────────────────────────────────────────────────── */
+static esp_err_t eth_init(esp_eth_handle_t *eth_handle_out)
+{
+    ESP_LOGI(TAG, "diag: eth_init entry (RGMII)");
+
+    eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
+    eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
+    phy_config.reset_gpio_num = ETH_PHY_RST_GPIO;
+
+    eth_esp32_emac_config_t esp32_emac_config = ETH_ESP32_EMAC_DEFAULT_CONFIG();
+    esp32_emac_config.smi_gpio.mdc_num = ETH_MDC_GPIO;
+    esp32_emac_config.smi_gpio.mdio_num = ETH_MDIO_GPIO;
+
+    /* RGMII data interface.  esp32s31 defines SOC_EMAC_USE_MULTI_IO_MUX, so the
+     * datapane GPIOs must be configured explicitly (see the basic ethernet
+     * example). */
+    esp32_emac_config.interface = EMAC_DATA_INTERFACE_RGMII;
+    esp32_emac_config.clock_config.rgmii.clock_rx_gpio = ETH_RX_CLK_GPIO;
+    esp32_emac_config.clock_config.rgmii.clock_tx_gpio = ETH_TX_CLK_GPIO;
+    esp32_emac_config.clock_config.rgmii.clock_phy_ref_gpio = -1; /* not used */
+    esp32_emac_config.emac_dataif_gpio.rgmii.tx_ctl_num = ETH_TX_CTL_GPIO;
+    esp32_emac_config.emac_dataif_gpio.rgmii.txd0_num = ETH_TXD0_GPIO;
+    esp32_emac_config.emac_dataif_gpio.rgmii.txd1_num = ETH_TXD1_GPIO;
+    esp32_emac_config.emac_dataif_gpio.rgmii.txd2_num = ETH_TXD2_GPIO;
+    esp32_emac_config.emac_dataif_gpio.rgmii.txd3_num = ETH_TXD3_GPIO;
+    esp32_emac_config.emac_dataif_gpio.rgmii.rx_ctl_num = ETH_RX_CTL_GPIO;
+    esp32_emac_config.emac_dataif_gpio.rgmii.rxd0_num = ETH_RXD0_GPIO;
+    esp32_emac_config.emac_dataif_gpio.rgmii.rxd1_num = ETH_RXD1_GPIO;
+    esp32_emac_config.emac_dataif_gpio.rgmii.rxd2_num = ETH_RXD2_GPIO;
+    esp32_emac_config.emac_dataif_gpio.rgmii.rxd3_num = ETH_RXD3_GPIO;
+
+    esp_eth_mac_t *mac = esp_eth_mac_new_esp32(&esp32_emac_config, &mac_config);
+    ESP_LOGI(TAG, "diag: mac_new -> %p", (void*)mac);
+    if (mac == NULL) {
+        ESP_LOGE(TAG, "create MAC instance failed");
+        return ESP_FAIL;
+    }
+
+    esp_eth_phy_t *phy = esp_eth_phy_new_generic(&phy_config);
+    ESP_LOGI(TAG, "diag: phy_new -> %p", (void*)phy);
+    if (phy == NULL) {
+        ESP_LOGE(TAG, "create PHY instance failed");
+        mac->del(mac);
+        return ESP_FAIL;
+    }
+
+    esp_eth_config_t config = ETH_DEFAULT_CONFIG(mac, phy);
+    ESP_LOGI(TAG, "diag: esp_eth_driver_install");
+    esp_err_t ret = esp_eth_driver_install(&config, eth_handle_out);
+    ESP_LOGI(TAG, "diag: esp_eth_driver_install ret=%d", (int)ret);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "eth driver install failed");
+        mac->del(mac);
+        phy->del(phy);
+        return ret;
+    }
+
+    ESP_LOGI(TAG, "Ethernet EMAC + Generic PHY initialised");
+    return ESP_OK;
+}
+
+static void eth_event_handler(void *arg, esp_event_base_t event_base,
+                              int32_t event_id, void *event_data)
+{
+    (void)event_base;
+    if (event_base == ETH_EVENT) {
+        esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
+        if (event_id == ETHERNET_EVENT_CONNECTED) {
+            uint8_t mac[6] = {0};
+            esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, mac);
+            ESP_LOGI(TAG, "Ethernet link up  %02x:%02x:%02x:%02x:%02x:%02x",
+                     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        } else if (event_id == ETHERNET_EVENT_DISCONNECTED) {
+            ESP_LOGI(TAG, "Ethernet link down");
+        } else if (event_id == ETHERNET_EVENT_START) {
+            ESP_LOGI(TAG, "Ethernet started");
+        } else if (event_id == ETHERNET_EVENT_STOP) {
+            ESP_LOGI(TAG, "Ethernet stopped");
+        }
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_ETH_GOT_IP) {
+        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "Ethernet got IP  IPSTR", IP2STR(&ev->ip_info.ip));
+        /* Flag to any observer (e.g. the status LED) that the board is up. */
+        if (s_ip_hook != NULL) {
+            s_ip_hook();
+        }
+    }
+}
+
+/* ─── HTTP server ────────────────────────────────────────────────────────── */
+static void flasher_net_httpd_send(httpd_req_t *r, const char *ctype,
+                       const uint8_t *body, size_t len)
+{
+    httpd_resp_set_type(r, ctype);
+    httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+    httpd_resp_sendstr(r, (const char *)body);
+    (void)len;
+}
+
+/*
+ * Copy up to `dst_cap` bytes of ring-buffer contents into `dst`.  The ring may
+ * have wrapped, so we copy the tail (head..end) followed by the lead (0..head).
+ * Returns the number of bytes written.  All copy sizes are bounded by the
+ * ring capacity and the destination size, so the copies are always in-bounds.
+ */
+static size_t ring_copy(const uint8_t *ring, size_t head, size_t count,
+                        uint8_t *dst, size_t dst_cap)
+{
+    size_t n = count;
+    if (n > LOG_RING_SIZE) {
+        n = LOG_RING_SIZE;   /* never read past the ring */
+    }
+    if (n > dst_cap) {
+        n = dst_cap;         /* never write past dst     */
+    }
+    if (n == 0) {
+        return 0;
+    }
+    if (count >= LOG_RING_SIZE) {
+        /* buffer wrapped: tail (head..end) then lead (0..head) */
+        size_t tail = LOG_RING_SIZE - head;
+        memcpy(dst, ring + head, tail);
+        memcpy(dst + tail, ring, n - tail);
+    } else {
+        memcpy(dst, ring + head, n);
+    }
+    return n;
+}
+
+/* ─── HTTP handlers ──────────────────────────────────────────────────────── */
+
+static esp_err_t httpd_handler_logs(httpd_req_t *r)
+{
+    char header[128];
+    int n = snprintf(header, sizeof(header),
+                     "-- S31 logs (esp32s31) @ %ums --\n\n",
+                     (unsigned int)esp_log_timestamp());
+
+    const size_t out_cap = LOG_RING_SIZE + 256;
+    uint8_t *out = malloc(out_cap);
+    if (out == NULL) {
+        return httpd_resp_send_500(r);
+    }
+
+    size_t out_len = 0;
+    if (n > 0) {
+        out_len = ring_copy((const uint8_t *)header, 0,
+                            (size_t)MIN(n, (int)sizeof(header) - 1), out, out_cap);
+    }
+
+    if (xSemaphoreTake(s_s31_mutex, portMAX_DELAY) == pdTRUE) {
+        out_len += ring_copy(s_s31_ring, s_s31_head, s_s31_count,
+                             out + out_len, out_cap - out_len);
+        xSemaphoreGive(s_s31_mutex);
+    }
+
+    flasher_net_httpd_send(r, "text/plain; charset=utf-8", out, out_len);
+    free(out);
+    return ESP_OK;
+}
+
+static esp_err_t httpd_handler_c3logs(httpd_req_t *r)
+{
+    char header[128];
+    int n = snprintf(header, sizeof(header),
+                     "-- C3 serial (esp32c3) @ %ums --\n\n",
+                     (unsigned int)esp_log_timestamp());
+
+    const size_t out_cap = LOG_RING_SIZE + 256;
+    uint8_t *out = malloc(out_cap);
+    if (out == NULL) {
+        return httpd_resp_send_500(r);
+    }
+
+    size_t out_len = 0;
+    if (n > 0) {
+        out_len = ring_copy((const uint8_t *)header, 0,
+                            (size_t)MIN(n, (int)sizeof(header) - 1), out, out_cap);
+    }
+
+    if (xSemaphoreTake(s_c3_mutex, portMAX_DELAY) == pdTRUE) {
+        out_len += ring_copy(s_c3_ring, s_c3_head, s_c3_count,
+                             out + out_len, out_cap - out_len);
+        xSemaphoreGive(s_c3_mutex);
+    }
+
+    flasher_net_httpd_send(r, "text/plain; charset=utf-8", out, out_len);
+    free(out);
+    return ESP_OK;
+}
+
+static esp_err_t httpd_handler_index(httpd_req_t *r)
+{
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("TCPAP_IF");
+    char ip[64] = "no-ip";
+    if (netif != NULL) {
+        esp_netif_ip_info_t ip_info;
+        if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
+            snprintf(ip, sizeof(ip), IPSTR, IP2STR(&ip_info.ip));
+        }
+    }
+
+    const char *html =
+        "<html><head><title>S31 -> C3 flasher</title></head><body>"
+        "<h1>S31 -> C3 flasher</h1>"
+        "<p>Ethernet IP: <strong>%s</strong></p>"
+        "<ul>"
+        "<li><a href=\"/logs\">/logs</a> &mdash; S31 esp_log progress</li>"
+        "<li><a href=\"/c3logs\">/c3logs</a> &mdash; C3 serial output</li>"
+        "</ul>"
+        "</body></html>";
+
+    char *buf = malloc(1024);
+    if (buf == NULL) {
+        return httpd_resp_send_500(r);
+    }
+    snprintf(buf, 1024, html, ip);
+    httpd_resp_set_type(r, "text/html");
+    httpd_resp_sendstr(r, buf);
+    free(buf);
+    return ESP_OK;
+}
+
+static httpd_handle_t start_httpd(void)
+{
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.lru_purge_enable = true; /* keep serving long-running /logs fetches */
+    /* Enable custom URI matching so the /api/v1/flash/{job_id}/progress
+     * endpoint (opaque job id) can be matched alongside the exact handlers. */
+    config.uri_match_fn = progress_uri_match;
+
+    httpd_handle_t server = NULL;
+    ESP_ERROR_CHECK(httpd_start(&server, &config));
+
+    static const httpd_uri_t logs = {
+        .uri = "/logs", .method = HTTP_GET, .handler = httpd_handler_logs,
+    };
+    static const httpd_uri_t c3logs = {
+        .uri = "/c3logs", .method = HTTP_GET, .handler = httpd_handler_c3logs,
+    };
+    static const httpd_uri_t index = {
+        .uri = "/", .method = HTTP_GET, .handler = httpd_handler_index,
+    };
+    static const httpd_uri_t devices = {
+        .uri = "/api/v1/devices", .method = HTTP_GET, .handler = httpd_handler_devices,
+    };
+    static const httpd_uri_t upload = {
+        .uri = "/api/v1/flash/upload", .method = HTTP_POST, .handler = httpd_handler_upload,
+    };
+    static const httpd_uri_t submit = {
+        .uri = "/api/v1/flash", .method = HTTP_POST, .handler = httpd_handler_submit,
+    };
+    static const httpd_uri_t progress = {
+        .uri = "/api/v1/flash/*/progress", .method = HTTP_GET,
+        .handler = httpd_handler_progress, .is_websocket = true,
+    };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &index));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &logs));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &c3logs));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &devices));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &upload));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &submit));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &progress));
+
+    ESP_LOGI(TAG, "HTTP server up on port %d", config.server_port);
+    return server;
+}
+
+/* ─── espbrew cluster API: helpers ──────────────────────────────────────── */
+
+/* Find `needle` in `haystack[0..haylen]`; returns an into-haystack pointer or
+ * NULL.  Used to parse the multipart/form-data body. */
+static const uint8_t *memsearch(const uint8_t *haystack, size_t haylen,
+                                const uint8_t *needle, size_t nlen)
+{
+    if (nlen == 0 || haystack == NULL || haylen < nlen) {
+        return NULL;
+    }
+    for (size_t i = 0; i + nlen <= haylen; ++i) {
+        if (memcmp(haystack + i, needle, nlen) == 0) {
+            return haystack + i;
+        }
+    }
+    return NULL;
+}
+
+/* Exact-URI match fallback for the custom progress matcher below. */
+static bool uri_exact_match(const char *ref, const char *uri, size_t len)
+{
+    return strlen(ref) == len && strncmp(ref, uri, len) == 0;
+}
+
+/*
+ * Custom URI matcher.  The espbrew progress endpoint is
+ * `/api/v1/flash/{job_id}/progress` where `{job_id}` is an opaque id, so the
+ * built-in exact matcher cannot match it.  We match that one template here and
+ * fall back to exact matching for every other registered URI.
+ */
+static bool progress_uri_match(const char *reference_uri, const char *uri, size_t len)
+{
+    if (strcmp(reference_uri, "/api/v1/flash/*/progress") == 0) {
+        static const char *kPfx  = "/api/v1/flash/";   /* 14 chars */
+        static const char *kTrail = "/progress";       /*  9 chars */
+        const size_t pfxlen  = 14;
+        const size_t traillen = 9;
+        if (len <= pfxlen + traillen) {
+            return false;   /* need at least one job-id char */
+        }
+        if (strncmp(uri, kPfx, pfxlen) != 0) {
+            return false;
+        }
+        if (strncmp(uri + len - traillen, kTrail, traillen) != 0) {
+            return false;
+        }
+        const size_t joblen = len - pfxlen - traillen;
+        for (size_t i = 0; i < joblen; ++i) {
+            char c = uri[pfxlen + i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_')) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return uri_exact_match(reference_uri, uri, len);
+}
+
+/* Read the whole request body into a PSRAM buffer (NUL-terminated). */
+static uint8_t *read_body(httpd_req_t *r, size_t *out_len)
+{
+    size_t clen = r->content_len;
+    uint8_t *body = malloc(clen + 1);
+    if (body == NULL) {
+        return NULL;
+    }
+    size_t total = 0;
+    while (total < clen) {
+        ssize_t n = httpd_req_recv(r, (char *)(body + total), clen - total);
+        if (n <= 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    body[total] = 0;
+    *out_len = total;
+    return body;
+}
+
+/* Minimal JSON helpers: pull a string / uint / bool value out of a request body.
+ * These are deliberately loose (no full parse) — the espbrew payloads are
+ * small and well-formed. */
+static const char *json_after_key(const char *body, const char *key)
+{
+    char pat[64];
+    int pn = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(body, pat);
+    if (p == NULL) {
+        return NULL;
+    }
+    p += pn;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ':') {
+        ++p;
+    }
+    return p;
+}
+
+static void json_get_str(const char *body, const char *key, char *out, size_t out_sz)
+{
+    out[0] = 0;
+    const char *p = json_after_key(body, key);
+    if (p == NULL || *p != '"') {
+        return;
+    }
+    ++p;
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < out_sz) {
+        if (*p == '\\' && i + 2 < out_sz) {
+            char n = p[1];
+            if (n == '"')      { out[i++] = '"';   p += 2; continue; }
+            if (n == '\\')     { out[i++] = '\\';  p += 2; continue; }
+            if (n == 'n')      { out[i++] = '\n';  p += 2; continue; }
+            if (n == 'r')      { out[i++] = '\r';  p += 2; continue; }
+            if (n == 't')      { out[i++] = '\t';  p += 2; continue; }
+            out[i++] = *p++;
+            continue;
+        }
+        out[i++] = *p++;
+    }
+    out[i] = 0;
+}
+
+static uint32_t json_get_u32(const char *body, const char *key, uint32_t def)
+{
+    const char *p = json_after_key(body, key);
+    if (p == NULL || (*p != '-' && (*p < '0' || *p > '9'))) {
+        return def;
+    }
+    return (uint32_t)strtoul(p, NULL, 10);
+}
+
+static bool json_get_bool(const char *body, const char *key, bool def)
+{
+    const char *p = json_after_key(body, key);
+    if (p == NULL) {
+        return def;
+    }
+    return (strncmp(p, "true", 4) == 0);
+}
+
+/* Send one WebSocket text frame.  The esp_http_server has already performed the
+ * RFC-6455 handshake (is_websocket == true) before calling this handler. */
+static esp_err_t ws_send_text(httpd_req_t *r, const char *json)
+{
+    httpd_ws_frame_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.final = true;
+    pkt.type  = HTTPD_WS_TYPE_TEXT;
+    pkt.len   = strlen(json);
+    pkt.payload = malloc(pkt.len ? pkt.len : 1);
+    if (pkt.payload == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(pkt.payload, json, pkt.len);
+    esp_err_t ret = httpd_ws_send_frame(r, &pkt);
+    free(pkt.payload);
+    return ret;
+}
+
+static void ws_close_frame(httpd_req_t *r)
+{
+    httpd_ws_frame_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.type = HTTPD_WS_TYPE_CLOSE;
+    (void)httpd_ws_send_frame(r, &pkt);
+}
+
+/* ─── espbrew cluster API: HTTP handlers ────────────────────────────────── */
+
+/* GET /api/v1/devices — advertise the attached C3 so the espbrew client can
+ * select it.  The client filters on status=="available" and uses `path` as the
+ * selector in the subsequent flash request. */
+static esp_err_t httpd_handler_devices(httpd_req_t *r)
+{
+    const char *json =
+        "[{\"device_id\":\"esp32c3-0001\",\"path\":\"/dev/ttyACM0\","
+        "\"real_path\":\"/dev/ttyACM0\",\"vid\":\"0x303a\","
+        "\"pid\":\"0x1001\",\"status\":\"available\","
+        "\"connected\":true,\"node_id\":\"s31-function-core\","
+        "\"chip_type\":\"esp32c3\",\"board_model\":\"ESP32-C3\","
+        "\"tags\":[],\"aliases\":[],\"reserved_by\":\"\"}]";
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+    httpd_resp_sendstr(r, json);
+    return ESP_OK;
+}
+
+/* POST /api/v1/flash/upload — stage the multipart 'firmware' part in PSRAM and
+ * return {file_id,size}. */
+static esp_err_t httpd_handler_upload(httpd_req_t *r)
+{
+    char ctype[256];
+    if (httpd_req_get_hdr_value_str(r, "Content-Type", ctype, sizeof(ctype)) != ESP_OK) {
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "missing content-type");
+    }
+
+    size_t clen = 0;
+    uint8_t *body = read_body(r, &clen);
+    if (body == NULL) {
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+
+    /* Extract the multipart boundary from Content-Type. */
+    const char *bpos = strstr(ctype, "boundary=");
+    if (bpos == NULL) {
+        free(body);
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "no boundary");
+    }
+    bpos += strlen("boundary=");
+    char boundary[128];
+    size_t bi = 0;
+    while (bpos[bi] && bpos[bi] != ' ' && bpos[bi] != '\r' &&
+           bpos[bi] != '\n' && bi + 1 < sizeof(boundary)) {
+        boundary[bi] = bpos[bi];
+        bi++;
+    }
+    boundary[bi] = 0;
+
+    /* Firmware bytes run from the end of the part headers (\r\n\r\n) up to the
+     * closing delimiter `--boundary--`. */
+    const uint8_t *fname = memsearch(body, clen, (const uint8_t *)"filename=", 9);
+    if (fname == NULL) {
+        free(body);
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "no firmware part");
+    }
+    const uint8_t *hend = memsearch(fname, clen - (size_t)(fname - body),
+                                    (const uint8_t *)"\r\n\r\n", 4);
+    if (hend == NULL) {
+        free(body);
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "bad multipart headers");
+    }
+    hend += 4;
+
+    char closing[140];
+    int cn = snprintf(closing, sizeof(closing), "--%s--", boundary);
+    if (cn <= 0) {
+        free(body);
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "bad boundary");
+    }
+    const uint8_t *cpos = memsearch(hend, clen - (size_t)(hend - body),
+                                    (const uint8_t *)closing, (size_t)cn);
+    if (cpos == NULL) {
+        free(body);
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "unterminated multipart");
+    }
+    size_t end = (size_t)(cpos - body);
+    if (end >= 2 && body[end - 2] == '\r' && body[end - 1] == '\n') {
+        end -= 2;
+    }
+    /* fw_size is the byte span from the hend *offset* up to the end offset.
+     * NB: `end` is an offset measured from `body`; `hend` is a *pointer*.
+     * We must subtract the hend *offset* (hend - body) — never the raw pointer
+     * address. Casting the pointer to size_t and subtracting it turns the small
+     * offset `end` into a garbage ~4 GB size, so malloc() fails with
+     * "out of PSRAM" even though 16 MB is free. */
+    size_t hend_off = (size_t)(hend - body);
+    size_t fw_size = end - hend_off;
+
+    free(body);
+    if (fw_size == 0) {
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "empty firmware");
+    }
+
+    /* Sanity guard: a staged size larger than the request body (or larger than
+     * the whole PSRAM) means the span was miscomputed. Reject loudly instead of
+     * handing a bogus size to malloc()/memcpy(). */
+    if (fw_size > clen || fw_size > esp_psram_get_size()) {
+        ESP_LOGE(TAG, "upload: bogus fw_size=%u (clen=%u psram=%u)",
+                 (unsigned)fw_size, (unsigned)clen, (unsigned)esp_psram_get_size());
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "bad firmware size");
+    }
+
+    ESP_LOGI(TAG, "upload: clen=%u fw_size=%u free_heap=%u psram_size=%u",
+             (unsigned)clen, (unsigned)fw_size,
+             (unsigned)esp_get_free_heap_size(),
+             (unsigned)esp_psram_get_size());
+
+    /* Stage the image in PSRAM. */
+    uint8_t *data = malloc(fw_size);
+    if (data == NULL) {
+        ESP_LOGE(TAG, "staging malloc(%u) FAILED: free_heap=%u free_psram=%u",
+                 (unsigned)fw_size, (unsigned)esp_get_free_heap_size(),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "out of PSRAM");
+    }
+    memcpy(data, hend, fw_size);
+
+    char file_id[JOB_ID_LEN];
+    snprintf(file_id, sizeof(file_id), "%08x", (unsigned)(s_job_counter++));
+
+    if (xSemaphoreTake(s_upload_mutex, portMAX_DELAY) == pdTRUE) {
+        if (s_upload_count < MAX_UPLOADS) {
+            upload_t *u = &s_uploads[s_upload_count++];
+            snprintf(u->file_id, sizeof(u->file_id), "%s", file_id);
+            u->data = data;
+            u->size = fw_size;
+        } else {
+            free(data);   /* table full; drop the extra image */
+        }
+        xSemaphoreGive(s_upload_mutex);
+    }
+
+    char resp[160];
+    int rn = snprintf(resp, sizeof(resp),
+                      "{\"file_id\":\"%s\",\"size\":%u}", file_id, (unsigned)fw_size);
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+    if (rn > 0) {
+        httpd_resp_sendstr(r, resp);
+        return ESP_OK;
+    }
+    return httpd_resp_send_500(r);
+}
+
+/* POST /api/v1/flash — parse the submit JSON and queue a flash job. */
+static esp_err_t httpd_handler_submit(httpd_req_t *r)
+{
+    size_t clen = 0;
+    uint8_t *body = read_body(r, &clen);
+    if (body == NULL) {
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+
+    char file_id[JOB_ID_LEN];
+    char device_path[128];
+    json_get_str((const char *)body, "file_id", file_id, sizeof(file_id));
+    json_get_str((const char *)body, "device_path", device_path, sizeof(device_path));
+    uint32_t offset = json_get_u32((const char *)body, "offset", 0);
+    bool erase = json_get_bool((const char *)body, "erase", false);
+    free(body);
+
+    if (file_id[0] == 0) {
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "missing file_id");
+    }
+
+    flasher_net_flash_job_t job;
+    memset(&job, 0, sizeof(job));
+    snprintf(job.file_id, sizeof(job.file_id), "%s", file_id);
+    job.offset = offset;
+    job.erase = erase;
+    snprintf(job.device_path, sizeof(job.device_path),
+             "%s", device_path[0] ? device_path : "/dev/ttyACM0");
+
+    if (xQueueSend(s_job_queue, &job, pdMS_TO_TICKS(10000)) != pdTRUE) {
+        httpd_resp_set_status(r, "503 Service Unavailable");
+        httpd_resp_set_type(r, "application/json");
+        httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+        httpd_resp_sendstr(r, "{\"error\":\"queue full\"}");
+        return ESP_FAIL;
+    }
+
+    char job_id[JOB_ID_LEN];
+    snprintf(job_id, sizeof(job_id), "job_%08x", (unsigned)(s_job_counter++));
+
+    char resp[320];
+    int rn = snprintf(resp, sizeof(resp),
+                      "{\"job_id\":\"%s\",\"status\":\"pending\",\"device_path\":\"%s\"}",
+                      job_id, job.device_path);
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+    if (rn > 0) {
+        httpd_resp_sendstr(r, resp);
+        return ESP_OK;
+    }
+    return httpd_resp_send_500(r);
+}
+
+/* GET /api/v1/flash/{job_id}/progress — WebSocket progress stream.  The
+ * esp_http_server performs the RFC-6455 handshake before calling this handler;
+ * we then relay the flash state until it reaches a terminal value. */
+static esp_err_t httpd_handler_progress(httpd_req_t *r)
+{
+    /* Pull {job_id} out of the request URI for echoing back in messages. */
+    char job_id[JOB_ID_LEN];
+    job_id[0] = 0;
+    const char *p = strstr(r->uri, "/api/v1/flash/");
+    if (p != NULL) {
+        p += strlen("/api/v1/flash/");
+        size_t i = 0;
+        while (p[i] && p[i] != '/' && i + 1 < sizeof(job_id)) {
+            job_id[i] = p[i];
+            i++;
+        }
+        job_id[i] = 0;
+    }
+
+    char msg[192];
+    int n = snprintf(msg, sizeof(msg),
+                     "{\"type\":\"init\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"connecting\"}",
+                     job_id);
+    if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
+        return ESP_OK;   /* client disconnected before we started */
+    }
+
+    const uint32_t MAX_TICKS = 800;   /* ~2 min safety cap at 250 ms/poll */
+    uint32_t ticks = 0;
+    while (ticks < MAX_TICKS) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        ++ticks;
+
+        flash_status_t st;
+        uint32_t prog;
+        char err[128];
+        if (xSemaphoreTake(s_flash_mutex, portMAX_DELAY) == pdTRUE) {
+            st = s_flash_status;
+            prog = s_flash_progress;
+            snprintf(err, sizeof(err), "%s", s_flash_error);
+            xSemaphoreGive(s_flash_mutex);
+        } else {
+            continue;
+        }
+
+        if (st == FS_COMPLETED) {
+            ESP_LOGI(TAG, "progress: job %s done -> sending complete + close to client", job_id);
+            n = snprintf(msg, sizeof(msg),
+                         "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":100,\"status\":\"completed\"}",
+                         job_id);
+            if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
+                return ESP_OK;   /* client disconnected */
+            }
+            ws_close_frame(r);
+            return ESP_OK;
+        }
+        if (st == FS_FAILED) {
+            n = snprintf(msg, sizeof(msg),
+                         "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"%s\"}",
+                         job_id, err);
+            if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
+                return ESP_OK;   /* client disconnected */
+            }
+            ws_close_frame(r);
+            return ESP_OK;
+        }
+
+        /* IDLE / CONNECTING / RUNNING: keep streaming progress. */
+        const char *status_str = (st == FS_RUNNING) ? "running" : "connecting";
+        n = snprintf(msg, sizeof(msg),
+                     "{\"type\":\"progress\",\"job_id\":\"%s\",\"progress\":%u,\"status\":\"%s\"}",
+                     job_id, (unsigned)prog, status_str);
+        if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
+            return ESP_OK;   /* client disconnected */
+        }
+    }
+
+    n = snprintf(msg, sizeof(msg),
+                 "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"timed out\"}",
+                 job_id);
+    if (n > 0) ws_send_text(r, msg);
+    ws_close_frame(r);
+    return ESP_OK;
+}
+
+/* ─── espbrew cluster API: public API (state + queue) ───────────────────── */
+
+void flasher_net_flash_set_state(uint32_t progress, const char *error)
+{
+    if (s_flash_mutex == NULL) {
+        return;
+    }
+    if (progress > 100) {
+        progress = 100;
+    }
+    if (xSemaphoreTake(s_flash_mutex, portMAX_DELAY) == pdTRUE) {
+        s_flash_progress = progress;
+        if (error != NULL && *error != 0) {
+            snprintf(s_flash_error, sizeof(s_flash_error), "%s", error);
+            s_flash_status = FS_FAILED;
+        } else {
+            s_flash_status = FS_CONNECTING;
+            if (progress >= 100) {
+                s_flash_status = FS_COMPLETED;
+            } else if (progress > 0) {
+                s_flash_status = FS_RUNNING;
+            }
+        }
+        xSemaphoreGive(s_flash_mutex);
+    }
+}
+
+const uint8_t *flasher_net_flash_get_upload(const char *file_id, size_t *size)
+{
+    if (file_id == NULL || size == NULL) {
+        return NULL;
+    }
+    *size = 0;
+    if (xSemaphoreTake(s_upload_mutex, portMAX_DELAY) == pdTRUE) {
+        for (uint8_t i = 0; i < s_upload_count; ++i) {
+            if (strcmp(s_uploads[i].file_id, file_id) == 0) {
+                *size = s_uploads[i].size;
+                xSemaphoreGive(s_upload_mutex);
+                return s_uploads[i].data;
+            }
+        }
+        xSemaphoreGive(s_upload_mutex);
+    }
+    return NULL;
+}
+
+esp_err_t flasher_net_flash_next_job(flasher_net_flash_job_t *job)
+{
+    if (job == NULL || s_job_queue == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (xQueueReceive(s_job_queue, job, portMAX_DELAY) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    return ESP_OK;
+}
+
+/* ─── public API ─────────────────────────────────────────────────────────── */
+void flasher_net_c3log_write(const uint8_t *buf, size_t len)
+{
+    if (buf == NULL || len == 0) {
+        return;
+    }
+    if (xSemaphoreTake(s_c3_mutex, portMAX_DELAY) == pdTRUE) {
+        ring_append(s_c3_ring, &s_c3_head, &s_c3_count, buf, len);
+        xSemaphoreGive(s_c3_mutex);
+    }
+}
+
+void flasher_net_c3log_reset(void)
+{
+    s_c3_head = 0;
+    s_c3_count = 0;
+}
+
+/*
+ * Application-provided capture hook.  Defined here so the esp-serial-flasher
+ * CDC-ACM port can reference it via an extern without depending on this
+ * component at compile time.  flasher_net_init() installs the real writer.
+ */
+void (*esp_c3log_capture_hook)(const uint8_t *, size_t) = NULL;
+
+static void c3log_capture(const uint8_t *data, size_t len)
+{
+    flasher_net_c3log_write(data, len);
+}
+
+void flasher_net_c3log_set_capture_hook(void (*hook)(const uint8_t *data, size_t len))
+{
+    esp_c3log_capture_hook = hook;
+}
+
+/*
+ * Optional application hook fired once the Ethernet DHCP lease is obtained
+ * (see the IP_EVENT_ETH_GOT_IP handler).  Used, for example, to flip the
+ * onboard status LED to "operational".  The variable itself is declared up top
+ * (see TAG) so the ETH event handler can reference it.
+ */
+void flasher_net_register_ip_hook(void (*hook)(void))
+{
+    s_ip_hook = hook;
+}
+
+esp_err_t flasher_net_init(void)
+{
+    /* Ring-buffer locks. */
+    ESP_LOGI(TAG, "diag: creating log mutexes");
+    s_s31_mutex = xSemaphoreCreateMutex();
+    s_c3_mutex = xSemaphoreCreateMutex();
+    if (s_s31_mutex == NULL || s_c3_mutex == NULL) {
+        ESP_LOGE(TAG, "failed to create log mutexes");
+        if (s_s31_mutex) vSemaphoreDelete(s_s31_mutex);
+        if (s_c3_mutex) vSemaphoreDelete(s_c3_mutex);
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "diag: log mutexes created");
+
+    /* Cluster flash API: firmware-storage lock, job queue, flash state. */
+    ESP_LOGI(TAG, "diag: creating cluster state");
+    s_upload_mutex = xSemaphoreCreateMutex();
+    s_flash_mutex = xSemaphoreCreateMutex();
+    s_job_queue = xQueueCreate(JOB_QUEUE_LEN, sizeof(flasher_net_flash_job_t));
+    if (s_upload_mutex == NULL || s_flash_mutex == NULL || s_job_queue == NULL) {
+        ESP_LOGE(TAG, "failed to create cluster state");
+        if (s_upload_mutex) vSemaphoreDelete(s_upload_mutex);
+        if (s_flash_mutex) vSemaphoreDelete(s_flash_mutex);
+        return ESP_FAIL;
+    }
+    s_upload_count = 0;
+    s_job_counter = 0;
+    s_flash_status = FS_IDLE;
+    s_flash_progress = 0;
+    s_flash_error[0] = 0;
+
+    /* 1. esp_log -> ring buffer. */
+    esp_log_set_vprintf(log_vprintf);
+    ESP_LOGI(TAG, "diag: esp_log vprintf installed");
+
+    /* 2. TCP/IP stack + event loop. */
+    ESP_LOGI(TAG, "diag: esp_netif_init");
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_LOGI(TAG, "diag: esp_event_loop_create_default");
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    /* 3. Ethernet driver. */
+    ESP_LOGI(TAG, "diag: eth_init entry");
+    esp_eth_handle_t eth_handle = NULL;
+    ESP_ERROR_CHECK(eth_init(&eth_handle));
+
+    /* 4. Attach to the TCP/IP stack. */
+    esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_ETH();
+    esp_netif_t *eth_netif = esp_netif_new(&netif_cfg);
+    if (eth_netif == NULL) {
+        ESP_LOGE(TAG, "esp_netif_new failed");
+        return ESP_FAIL;
+    }
+    esp_eth_netif_glue_handle_t glue = esp_eth_new_netif_glue(eth_handle);
+    ESP_ERROR_CHECK(esp_netif_attach(eth_netif, glue));
+
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID,
+                                                      eth_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP,
+                                                      eth_event_handler, NULL));
+
+    /* 5. Start DHCP + link. */
+    ESP_ERROR_CHECK(esp_eth_start(eth_handle));
+
+    /* 6. HTTP relay server. */
+    httpd_handle_t httpd_server = start_httpd();
+    (void)httpd_server;
+
+    /* 7. Relay the CDC-ACM inbound stream (C3 console) to /c3logs. */
+    flasher_net_c3log_set_capture_hook(c3log_capture);
+
+    ESP_LOGI(TAG, "cluster-comms up (eth + /logs + /c3logs)");
+    return ESP_OK;
+}

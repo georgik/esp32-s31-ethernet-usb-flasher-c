@@ -1,0 +1,15 @@
+# ESP-IDF build output
+build/
+
+# Generated config (regenerated from sdkconfig.defaults via `idf.py set-target`)
+sdkconfig
+sdkconfig.old
+
+# Crash / core artifacts
+core
+core.*
+
+# Editor / OS noise
+*.swp
+*.tmp
+.DS_Store

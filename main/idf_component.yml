@@ -1,0 +1,16 @@
+dependencies:
+  # USB CDC-ACM host driver (enumerates the C3's USB Serial JTAG as a CDC port).
+  usb_host_cdc_acm:
+    version: ^2
+    rules:
+    - if: target in [esp32s31]
+  # USB virtual-serial converters used by the esp-serial-flasher port fallback.
+  usb_host_cp210x_vcp:
+    version: ^2.2
+    rules:
+    - if: target in [esp32s31]
+  usb_host_ch34x_vcp:
+    version: ^2.2.1
+    rules:
+    - if: target in [esp32s31]
+  espressif/led_strip: ^3.1.1
