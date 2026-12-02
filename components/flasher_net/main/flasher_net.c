@@ -53,6 +53,16 @@ static const char *TAG = "flasher_net";
 static void (*s_ip_hook)(void) = NULL;
 
 /*
+ * True while the SoftAP provisioning manager is driving the Wi-Fi STA.  While
+ * it is active the manager owns the STA lifecycle (scan, connect, reconnect),
+ * so the WIFI_EVENT handler must NOT call esp_wifi_connect() itself — doing so
+ * against a STA with no SSID configured returns ESP_ERR_WIFI_SSID and, guarded
+ * by ESP_ERROR_CHECK, aborts the whole board.  Cleared again once provisioning
+ * stops (NETWORK_PROV_END) so a later drop re-triggers a normal reconnect.
+ */
+static bool s_prov_running = false;
+
+/*
  * Transport-selection state.  The board prefers Ethernet (the cable is plug-and-
  * play and matches the espbrew cluster design) but, when no link is present,
  * falls back to Wi-Fi: join stored creds if already provisioned, otherwise enter
@@ -314,11 +324,19 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     (void)arg;
     if (event_base == WIFI_EVENT) {
         if (event_id == WIFI_EVENT_STA_START) {
-            /* Already-provisioned path: connect to the stored AP. */
-            ESP_ERROR_CHECK(esp_wifi_connect());
+            /* Only the already-provisioned (pure STA) path connects here.  In
+             * provisioning mode the manager owns the STA, so we must not call
+             * esp_wifi_connect() — with no SSID set it returns
+             * ESP_ERR_WIFI_SSID, which ESP_ERROR_CHECK turns into an abort. */
+            if (!s_prov_running) {
+                ESP_ERROR_CHECK(esp_wifi_connect());
+            }
         } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
-            /* (Re)connect on drop / after the manager hands off after prov. */
-            ESP_ERROR_CHECK(esp_wifi_connect());
+            /* (Re)connect on drop / after the manager hands off after prov.
+             * Skip while provisioning: the manager drives reconnect. */
+            if (!s_prov_running) {
+                ESP_ERROR_CHECK(esp_wifi_connect());
+            }
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
@@ -352,6 +370,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
             break;
         }
         case NETWORK_PROV_END:
+            /* Provisioning has stopped (success or the manager was stopped):
+             * hand the STA back to the normal reconnect path. */
+            s_prov_running = false;
             ESP_LOGI(TAG, "Wi-Fi provisioning stopped");
             break;
         default:
@@ -1220,6 +1241,10 @@ static void transport_selection_task(void *arg)
          * (the pop string below).  It stops neighbours from eavesdropping the
          * password or injecting their own creds during provisioning. */
         const char *pop = "s31-flasher-pop";
+
+        /* Tell the WIFI_EVENT handler that the manager now owns the STA, so it
+         * stops calling esp_wifi_connect() (which would abort on ESP_ERR_WIFI_SSID). */
+        s_prov_running = true;
 
         ESP_ERROR_CHECK(network_prov_mgr_start_provisioning(
             NETWORK_PROV_SECURITY_1, (const void *)pop, ssid, NULL));
