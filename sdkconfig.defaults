@@ -1,33 +1,13 @@
 # This file was generated using idf.py save-defconfig or menuconfig [D] key. It can be edited manually.
-# Espressif IoT Development Framework (ESP-IDF) 6.2.0 Project Minimal Configuration
+# Espressif IoT Development Framework (ESP-IDF) 6.3.0 Project Minimal Configuration
 #
 # default:
 CONFIG_IDF_TARGET="esp32s31"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_BT_ENABLED=y
 CONFIG_HTTPD_WS_SUPPORT=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_SPEED_250M=y
-CONFIG_SERIAL_FLASHER_PORT_USB_CDC_ACM=y
-# Wi-Fi provisioning security: enable SECURITY_1 (X25519 + AES-CTR + PoP),
-# chosen in wiki/s31-wifi-provisioning.md. SECURITY_2 stays enabled too so the
-# component builds both code paths.
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1=y
-# Partition table.  The app image (Ethernet + Wi-Fi + BLE provisioning +
-# esp_http_server relay) grows past ~1.8 MB, which overflows the built-in
-# single-app tables (max 1500K factory).  The board (ESP32-S31 Function Core
-# Board) has 16 MB of SPI flash, so we use a custom single-"factory" table
-# (partitions/s31_c3_flasher.csv) with an 8M app partition.  Persisted here so a
-# fresh build on any machine selects it (idf.py reconfigure reads this file).
-CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions/s31_c3_flasher.csv"
-# Match the physical flash on the board (16 MB) so the partition-table
-# generator accepts the 8M factory and esp_flash_init targets the real chip.
-# (CONFIG_ESPTOOLPY_FLASHSIZE is the real ESP-IDF symbol, not CONFIG_FLASH_SIZE.)
-CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
-# Wi-Fi (BLE) provisioning: enable the Bluetooth host.  network_prov_scheme_ble
-# runs over protocomm_ble -> simple_ble, which uses the Bluedroid GATT stack,
-# so we keep the default Bluedroid host (BT_HOST defaults to
-# BT_BLUEDROID_ENABLED).  The BLE stack is brought up automatically by the
-# provisioning manager when provisioning starts, so no app-side esp_bt init is
-# required.
-CONFIG_BT_ENABLED=y
+CONFIG_SERIAL_FLASHER_PORT_USB_CDC_ACM=y
