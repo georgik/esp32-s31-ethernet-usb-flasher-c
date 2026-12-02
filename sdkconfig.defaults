@@ -12,6 +12,10 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # AND enable the BT host below (the BLE scheme needs the Bluedroid stack).
 # CONFIG_BT_ENABLED=y
 CONFIG_HTTPD_WS_SUPPORT=y
+# Required so the progress WS can register a ws_post_handshake_cb: the espbrew
+# client reads only (sends no frame), so esp_http_server never invokes the WS
+# handler on its own — we must begin streaming from the post-handshake hook.
+CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_SPEED_250M=y
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1=y

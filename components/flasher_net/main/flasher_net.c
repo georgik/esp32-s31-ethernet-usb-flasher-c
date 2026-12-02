@@ -117,6 +117,7 @@ static esp_err_t httpd_handler_devices(httpd_req_t *r);
 static esp_err_t httpd_handler_upload(httpd_req_t *r);
 static esp_err_t httpd_handler_submit(httpd_req_t *r);
 static esp_err_t httpd_handler_progress(httpd_req_t *r);
+static esp_err_t progress_post_handshake_cb(httpd_req_t *r);
 static bool progress_uri_match(const char *reference_uri, const char *uri, size_t len);
 
 /* ─── S31 log ring buffer (served by /logs) ─────────────────────────────── */
@@ -579,6 +580,7 @@ static httpd_handle_t start_flasher_httpd(void)
     static const httpd_uri_t progress = {
         .uri = "/api/v1/flash/*/progress", .method = HTTP_GET,
         .handler = httpd_handler_progress, .is_websocket = true,
+        .ws_post_handshake_cb = progress_post_handshake_cb,   /* stream w/o a client frame */
     };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &index));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &logs));
@@ -732,9 +734,13 @@ static bool json_get_bool(const char *body, const char *key, bool def)
     return (strncmp(p, "true", 4) == 0);
 }
 
-/* Send one WebSocket text frame.  The esp_http_server has already performed the
- * RFC-6455 handshake (is_websocket == true) before calling this handler. */
-static esp_err_t ws_send_text(httpd_req_t *r, const char *json)
+/*
+ * Send one WebSocket text frame over an explicit (handle, fd) — used by the
+ * progress-stream task, which runs OUTSIDE the httpd task and therefore cannot
+ * build its frames from an httpd_req_t.  esp_http_server has already performed
+ * the RFC-6455 handshake (is_websocket == true) by the time we get here.
+ */
+static esp_err_t ws_send_text_fd(httpd_handle_t hd, int fd, const char *json)
 {
     httpd_ws_frame_t pkt;
     memset(&pkt, 0, sizeof(pkt));
@@ -746,17 +752,18 @@ static esp_err_t ws_send_text(httpd_req_t *r, const char *json)
         return ESP_ERR_NO_MEM;
     }
     memcpy(pkt.payload, json, pkt.len);
-    esp_err_t ret = httpd_ws_send_frame(r, &pkt);
+    esp_err_t ret = httpd_ws_send_frame_async(hd, fd, &pkt);
     free(pkt.payload);
     return ret;
 }
 
-static void ws_close_frame(httpd_req_t *r)
+/* Send a WebSocket CLOSE frame over an explicit (handle, fd). */
+static void ws_close_frame_fd(httpd_handle_t hd, int fd)
 {
     httpd_ws_frame_t pkt;
     memset(&pkt, 0, sizeof(pkt));
     pkt.type = HTTPD_WS_TYPE_CLOSE;
-    (void)httpd_ws_send_frame(r, &pkt);
+    (void)httpd_ws_send_frame_async(hd, fd, &pkt);
 }
 
 /* ─── espbrew cluster API: HTTP handlers ────────────────────────────────── */
@@ -959,42 +966,62 @@ static esp_err_t httpd_handler_submit(httpd_req_t *r)
     return httpd_resp_send_500(r);
 }
 
-/* GET /api/v1/flash/{job_id}/progress — WebSocket progress stream.  The
- * esp_http_server performs the RFC-6455 handshake before calling this handler;
- * we then relay the flash state until it reaches a terminal value. */
+/*
+ * GET /api/v1/flash/{job_id}/progress — WebSocket progress stream.
+ *
+ * The handler below is intentionally a no-op.  esp_http_server only invokes a
+ * WS handler when the client *sends a frame*, but the espbrew client sends
+ * none (it only reads), so this handler never runs — `init` was never sent and
+ * the client blocked on its first ReadJSON.  Streaming is instead driven from
+ * progress_post_handshake_cb() (spawned during the handshake), so keeping the
+ * handler busy would double-stream if a frame ever arrived. */
 static esp_err_t httpd_handler_progress(httpd_req_t *r)
 {
-    /* Pull {job_id} out of the request URI for echoing back in messages. */
-    char job_id[JOB_ID_LEN];
-    job_id[0] = 0;
-    const char *p = strstr(r->uri, "/api/v1/flash/");
-    if (p != NULL) {
-        p += strlen("/api/v1/flash/");
-        size_t i = 0;
-        while (p[i] && p[i] != '/' && i + 1 < sizeof(job_id)) {
-            job_id[i] = p[i];
-            i++;
-        }
-        job_id[i] = 0;
-    }
+    (void)r;
+    return ESP_OK;
+}
 
+/* Arg block handed to the progress-stream task: the httpd handle + socket fd of
+ * the connected client, plus the echoed job id. */
+typedef struct {
+    httpd_handle_t hd;
+    int            fd;
+    char           job_id[JOB_ID_LEN];
+} progress_stream_arg_t;
+
+/*
+ * Stream flash progress to the espbrew client until the flash reaches a terminal
+ * state (or the ~2-min safety cap).  Driven purely by s_flash_status, so it
+ * needs NO client frame to run.  This mirrors the Go leader's goroutine handler
+ * (it writes `init` immediately, then streams) — which is why the client,
+ * expecting a server-initiated stream, finally receives frames and a clean
+ * close.  Runs OUTSIDE the httpd task, so it uses the fd-based ws_*_fd() sends.
+ */
+static void progress_stream_task(void *arg)
+{
+    progress_stream_arg_t *a = arg;
     char msg[192];
-    int n = snprintf(msg, sizeof(msg),
-                     "{\"type\":\"init\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"connecting\"}",
-                     job_id);
-    if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
-        return ESP_OK;   /* client disconnected before we started */
-    }
-
+    char err[128];
+    flash_status_t st;
+    uint32_t prog = 0;
     const uint32_t MAX_TICKS = 800;   /* ~2 min safety cap at 250 ms/poll */
     uint32_t ticks = 0;
+    int closed = 0;
+    int n;
+
+    /* Announce the job, then stream progress until a terminal state. */
+    n = snprintf(msg, sizeof(msg),
+                 "{\"type\":\"init\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"connecting\"}",
+                 a->job_id);
+    if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) {
+        free(a);
+        vTaskDelete(NULL);
+    }
+
     while (ticks < MAX_TICKS) {
         vTaskDelay(pdMS_TO_TICKS(250));
         ++ticks;
 
-        flash_status_t st;
-        uint32_t prog;
-        char err[128];
         if (xSemaphoreTake(s_flash_mutex, portMAX_DELAY) == pdTRUE) {
             st = s_flash_status;
             prog = s_flash_progress;
@@ -1005,42 +1032,80 @@ static esp_err_t httpd_handler_progress(httpd_req_t *r)
         }
 
         if (st == FS_COMPLETED) {
-            ESP_LOGI(TAG, "progress: job %s done -> sending complete + close to client", job_id);
+            ESP_LOGI(TAG, "progress: job %s done -> sending complete + close to client", a->job_id);
             n = snprintf(msg, sizeof(msg),
                          "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":100,\"status\":\"completed\"}",
-                         job_id);
-            if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
-                return ESP_OK;   /* client disconnected */
-            }
-            ws_close_frame(r);
-            return ESP_OK;
+                         a->job_id);
+            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) { break; }
+            ws_close_frame_fd(a->hd, a->fd);
+            closed = 1;
+            break;
         }
         if (st == FS_FAILED) {
             n = snprintf(msg, sizeof(msg),
                          "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"%s\"}",
-                         job_id, err);
-            if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
-                return ESP_OK;   /* client disconnected */
-            }
-            ws_close_frame(r);
-            return ESP_OK;
+                         a->job_id, err);
+            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) { break; }
+            ws_close_frame_fd(a->hd, a->fd);
+            closed = 1;
+            break;
         }
 
         /* IDLE / CONNECTING / RUNNING: keep streaming progress. */
         const char *status_str = (st == FS_RUNNING) ? "running" : "connecting";
         n = snprintf(msg, sizeof(msg),
                      "{\"type\":\"progress\",\"job_id\":\"%s\",\"progress\":%u,\"status\":\"%s\"}",
-                     job_id, (unsigned)prog, status_str);
-        if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
-            return ESP_OK;   /* client disconnected */
-        }
+                     a->job_id, (unsigned)prog, status_str);
+        if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) { break; }
     }
 
-    n = snprintf(msg, sizeof(msg),
-                 "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"timed out\"}",
-                 job_id);
-    if (n > 0) ws_send_text(r, msg);
-    ws_close_frame(r);
+    if (!closed) {   /* safety cap reached with no terminal state */
+        n = snprintf(msg, sizeof(msg),
+                     "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"timed out\"}",
+                     a->job_id);
+        if (n > 0) ws_send_text_fd(a->hd, a->fd, msg);
+        ws_close_frame_fd(a->hd, a->fd);
+    }
+
+    free(a);
+    vTaskDelete(NULL);
+}
+
+/*
+ * Post-handshake hook.  esp_http_server invokes the registered WS *handler* only
+ * when the client sends a frame (which the espbrew client never does), so here,
+ * during the handshake, we capture the socket and spawn progress_stream_task(),
+ * which drives progress purely from flash state.  Returns ESP_OK so the
+ * handshake proceeds normally.
+ */
+static esp_err_t progress_post_handshake_cb(httpd_req_t *req)
+{
+    /* Pull {job_id} out of the request URI for echoing back in messages. */
+    char job_id[JOB_ID_LEN];
+    job_id[0] = 0;
+    const char *p = strstr(req->uri, "/api/v1/flash/");
+    if (p != NULL) {
+        p += strlen("/api/v1/flash/");
+        size_t i = 0;
+        while (p[i] && p[i] != '/' && i + 1 < sizeof(job_id)) {
+            job_id[i] = p[i];
+            i++;
+        }
+        job_id[i] = 0;
+    }
+
+    progress_stream_arg_t *arg = malloc(sizeof(*arg));
+    if (arg == NULL) {
+        return ESP_OK;   /* no memory to stream; connection is still valid */
+    }
+    arg->hd = req->handle;
+    arg->fd = httpd_req_to_sockfd(req);
+    snprintf(arg->job_id, sizeof(arg->job_id), "%s", job_id);
+
+    if (xTaskCreate(progress_stream_task, "prog_stream", 4096, arg,
+                    1, NULL) != pdTRUE) {
+        free(arg);
+    }
     return ESP_OK;
 }
 
