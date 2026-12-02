@@ -337,13 +337,24 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
              * esp_wifi_connect() — with no SSID set it returns
              * ESP_ERR_WIFI_SSID, which ESP_ERROR_CHECK turns into an abort. */
             if (!s_prov_running) {
-                ESP_ERROR_CHECK(esp_wifi_connect());
+                /* esp_wifi_connect() may race with esp_wifi_start()'s own
+                 * auto-connect (stored creds): the STA is already connecting,
+                 * so the call returns ESP_ERR_WIFI_CONN.  That is not an error
+                 * — treat it as "already on it" and only abort on a genuinely
+                 * unexpected failure. */
+                esp_err_t ret = esp_wifi_connect();
+                if (ret != ESP_OK && ret != ESP_ERR_WIFI_CONN) {
+                    ESP_ERROR_CHECK(ret);
+                }
             }
         } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
             /* (Re)connect on drop / after the manager hands off after prov.
              * Skip while provisioning: the manager drives reconnect. */
             if (!s_prov_running) {
-                ESP_ERROR_CHECK(esp_wifi_connect());
+                esp_err_t ret = esp_wifi_connect();
+                if (ret != ESP_OK && ret != ESP_ERR_WIFI_CONN) {
+                    ESP_ERROR_CHECK(ret);
+                }
             }
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
@@ -528,12 +539,13 @@ static esp_err_t httpd_handler_index(httpd_req_t *r)
 }
 
 /*
- * Start the flasher's esp_http_server.  This is called *after* a transport has
- * been selected (see transport_selection_task), not at board init:
- * esp_http_server binds the default network interface at install time, and that
- * default netif changes as the transport changes (SoftAP AP during provisioning
- * -> STA after, or Ethernet).  Starting here keeps a single, stable server
- * bound to the transport that actually carries the espbrew cluster traffic.
+ * Start the flasher's esp_http_server.  Called ONCE, at board init, in
+ * flasher_net_init() (see the call site there) — NOT deferred to
+ * transport_selection_task().  esp_http_server binds to INADDR_ANY (all
+ * interfaces) at install time, so it serves the espbrew REST API regardless of
+ * which transport later wins.  (Deferring the start until a transport had an IP
+ * crashed: httpd_server_init: error in listen, errno 112 = EHOSTDOWN, because
+ * listen() on a freshly-joined Wi-Fi STA netif fails.  See the wiki.)
  */
 static httpd_handle_t start_flasher_httpd(void)
 {
@@ -1261,7 +1273,8 @@ static void transport_selection_task(void *arg)
         network_prov_mgr_deinit();
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
         ESP_ERROR_CHECK(esp_wifi_start());
-        ESP_ERROR_CHECK(esp_wifi_connect());
+        /* NB: no esp_wifi_connect() here — the WIFI_EVENT_STA_START handler
+         * owns the connect, avoiding a double-connect ESP_ERR_WIFI_CONN abort. */
     } else {
 #if defined(CONFIG_FEA_BLE_PROVISIONING)
         ESP_LOGI(TAG, "Not provisioned; entering BLE provisioning mode");
@@ -1435,9 +1448,9 @@ esp_err_t flasher_net_init(void)
     }
 
 #if defined(CONFIG_FEA_BLE_PROVISIONING)
-    ESP_LOGI(TAG, "cluster-comms up (eth + wifi + BLE provisioning; HTTP deferred)");
+    ESP_LOGI(TAG, "cluster-comms up (eth + wifi + BLE provisioning; HTTP up at boot)");
 #else
-    ESP_LOGI(TAG, "cluster-comms up (eth + wifi + SoftAP provisioning; HTTP deferred)");
+    ESP_LOGI(TAG, "cluster-comms up (eth + wifi + SoftAP provisioning; HTTP up at boot)");
 #endif
     return ESP_OK;
 }
