@@ -1155,12 +1155,18 @@ static void get_prov_service_name(char *name, size_t max)
 
 /*
  * Bring up the Wi-Fi stack used by the fallback transport: the STA netif (to
- * join the provisioned AP).  During provisioning the board advertises over the
- * selected transport (BLE or SoftAP) only — no Wi-Fi at all — and the
- * provisioning manager starts/configures the STA itself once the credentials
- * arrive.  We do NOT call esp_wifi_start() here; the transport-selection task
- * starts Wi-Fi once it has decided which Wi-Fi path to take (STA only, since
- * neither BLE nor SoftAP provisioning uses an AP netif).
+ * join the provisioned AP) and, for the SoftAP transport, the AP netif (which
+ * owns the SoftAP DHCP server that hands the provisioning phone its address —
+ * see the note below).  We do NOT call esp_wifi_start() here; the
+ * transport-selection task starts Wi-Fi once it has decided which path to take.
+ *
+ * The AP netif is created unconditionally because it is harmless for the BLE
+ * path (which ignores it) and dormant in pure STA mode, but it is REQUIRED for
+ * SoftAP: the network_provisioning SoftAP scheme only calls
+ * esp_wifi_set_mode(WIFI_MODE_APSTA) + esp_wifi_set_config(WIFI_IF_AP); it never
+ * starts the DHCP server, which the esp-netif layer starts only for a netif
+ * carrying the ESP_NETIF_DHCP_SERVER flag (set by esp_netif_create_default_wifi_ap).
+ * Omitting the AP netif made phones associate but get no lease (fixed 2026-12-02).
  */
 static void flasher_net_wifi_init(void)
 {
@@ -1188,15 +1194,16 @@ static void flasher_net_wifi_init(void)
 }
 
 /*
- * Called once a transport has an IP.  Starts the (deferred) flasher HTTP server,
- * moves the status LED to operational green, and fires the application IP hook.
- * This is the single point where the espbrew endpoints come online, regardless
- * of whether the transport is Ethernet or Wi-Fi.
+ * Called once a transport has an IP.  Moves the status LED to operational green
+ * and fires the application IP hook.  The flasher HTTP server is started once,
+ * at boot, in flasher_net_init() (see below) — NOT here — because esp_http_server
+ * binds to INADDR_ANY (all interfaces) and listening on a freshly-joined Wi-Fi
+ * netif fails with EHOSTDOWN.  The espbrew endpoints therefore come online
+ * regardless of which transport wins, before the transport is even selected.
  */
 static void transport_up(void)
 {
-    ESP_LOGI(TAG, "transport up; starting flasher HTTP server");
-    start_flasher_httpd();
+    ESP_LOGI(TAG, "transport up");
     led_state_set(LED_STATE_OPERATIONAL);
     if (s_ip_hook != NULL) {
         s_ip_hook();
@@ -1270,7 +1277,7 @@ static void transport_selection_task(void *arg)
         /* SECURITY_1: X25519 key exchange + AES-CTR + a proof-of-possession
          * (the pop string below).  It stops neighbours from eavesdropping the
          * password or injecting their own creds during provisioning. */
-        const char *pop = "s31-flasher-pop";
+        const char *pop = "s31";
 
         /* Tell the WIFI_EVENT handler that the manager now owns the STA, so it
          * stops calling esp_wifi_connect() (which would abort on ESP_ERR_WIFI_SSID). */
@@ -1335,6 +1342,15 @@ esp_err_t flasher_net_init(void)
     ESP_LOGI(TAG, "diag: esp_event_loop_create_default");
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+    /* 2b. Flasher HTTP relay, started ONCE at boot.  esp_http_server binds to
+     * INADDR_ANY (every interface), so it serves the espbrew REST API (/logs,
+     * /c3logs, flash endpoints) regardless of which transport later wins.  It
+     * MUST be started here, before any netif comes up: listening on a
+     * freshly-joined Wi-Fi STA netif fails with EHOSTDOWN (see the transport_up
+     * comment).  This is the original always-on web server, kept over the
+     * deferred design. */
+    start_flasher_httpd();
+
     /* 3. Ethernet driver. */
     ESP_LOGI(TAG, "diag: eth_init entry");
     esp_eth_handle_t eth_handle = NULL;
@@ -1359,9 +1375,9 @@ esp_err_t flasher_net_init(void)
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
     /* 6. Wi-Fi fallback transport + provisioning manager.  The HTTP relay
-     * server is intentionally NOT started here (see start_flasher_httpd): it is
-     * brought up only after a transport has been selected, so it binds the
-     * correct default netif.  The SoftAP scheme needs the AP netif created in
+     * server was already started once, at boot, in step 2b (esp_http_server
+     * binds INADDR_ANY, so it serves on whichever interface later comes up).
+     * The SoftAP scheme needs the AP netif created in
      * flasher_net_wifi_init() (it owns the SoftAP DHCP server that gives the
      * phone its address); the BLE scheme ignores it.  Either transport is
      * transport-agnostic protocomm under the hood. */
