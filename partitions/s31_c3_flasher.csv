@@ -1,0 +1,10 @@
+# Name,   Type, SubType, Offset,  Size, Flags
+#
+# Custom partition table for the ESP32-S31 flasher.  The app image (Ethernet +
+# Wi-Fi + BLE provisioning + esp_http_server relay) grows past the 1500K factory
+# of the built-in "single_app_large" table, so we use a larger single "factory"
+# app partition that still fits comfortably inside the board's 16 MB of SPI
+# flash.  Offsets are computed by the partition-table generator (left blank).
+nvs,      data, nvs,     ,        0x6000,
+phy_init, data, phy,     ,        0x1000,
+factory,  app,  factory, ,        8M,
