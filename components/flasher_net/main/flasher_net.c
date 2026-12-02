@@ -735,35 +735,72 @@ static bool json_get_bool(const char *body, const char *key, bool def)
 }
 
 /*
- * Send one WebSocket text frame over an explicit (handle, fd) — used by the
- * progress-stream task, which runs OUTSIDE the httpd task and therefore cannot
- * build its frames from an httpd_req_t.  esp_http_server has already performed
- * the RFC-6455 handshake (is_websocket == true) by the time we get here.
+ * fd-based WS send helpers.  The progress-stream task runs OUTSIDE the httpd
+ * task, so it has no httpd_req_t — only the socket fd.  esp_http_server has
+ * already performed the RFC-6455 handshake (is_websocket == true) by the time
+ * we get here.  Transfers are queued into the httpd task via httpd_queue_work()
+ * (see ws_async_send_fn) because esp_http_server only allows transmitting on a
+ * WS socket from its own task context.
  */
+/*
+ * Async WS-transfer work item.  esp_http_server only permits transmitting on a
+ * WS socket from inside its own task, so a payload handed to it must outlive the
+ * httpd_queue_work() call — we keep it inside this struct and free it once the
+ * transfer has actually run.
+ */
+typedef struct {
+    httpd_handle_t hd;
+    int            fd;
+    httpd_ws_frame_t pkt;
+} ws_async_send_arg_t;
+
+/* Runs inside the httpd task (queued via httpd_queue_work).  This is the
+ * supported way to transmit on a WS socket from outside that task — the
+ * alternative (calling httpd_ws_send_frame_async directly from another task)
+ * races on session state. */
+static void ws_async_send_fn(void *arg)
+{
+    ws_async_send_arg_t *a = arg;
+    (void)httpd_ws_send_frame_async(a->hd, a->fd, &a->pkt);
+    free(a->pkt.payload);
+    free(a);
+}
+
+/* Send a WS TEXT frame over an explicit (handle, fd), from outside the httpd
+ * task.  Queued into the httpd task so the transfer runs in its own context. */
 static esp_err_t ws_send_text_fd(httpd_handle_t hd, int fd, const char *json)
 {
-    httpd_ws_frame_t pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    pkt.final = true;
-    pkt.type  = HTTPD_WS_TYPE_TEXT;
-    pkt.len   = strlen(json);
-    pkt.payload = malloc(pkt.len ? pkt.len : 1);
-    if (pkt.payload == NULL) {
+    ws_async_send_arg_t *a = malloc(sizeof(*a));
+    if (a == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    memcpy(pkt.payload, json, pkt.len);
-    esp_err_t ret = httpd_ws_send_frame_async(hd, fd, &pkt);
-    free(pkt.payload);
-    return ret;
+    a->hd  = hd;
+    a->fd  = fd;
+    memset(&a->pkt, 0, sizeof(a->pkt));
+    a->pkt.final = true;
+    a->pkt.type  = HTTPD_WS_TYPE_TEXT;
+    a->pkt.len   = strlen(json);
+    a->pkt.payload = malloc(a->pkt.len ? a->pkt.len : 1);
+    if (a->pkt.payload == NULL) {
+        free(a);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(a->pkt.payload, json, a->pkt.len);
+    return httpd_queue_work(hd, ws_async_send_fn, a);
 }
 
 /* Send a WebSocket CLOSE frame over an explicit (handle, fd). */
 static void ws_close_frame_fd(httpd_handle_t hd, int fd)
 {
-    httpd_ws_frame_t pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    pkt.type = HTTPD_WS_TYPE_CLOSE;
-    (void)httpd_ws_send_frame_async(hd, fd, &pkt);
+    ws_async_send_arg_t *a = malloc(sizeof(*a));
+    if (a == NULL) {
+        return;
+    }
+    a->hd  = hd;
+    a->fd  = fd;
+    memset(&a->pkt, 0, sizeof(a->pkt));
+    a->pkt.type = HTTPD_WS_TYPE_CLOSE;
+    (void)httpd_queue_work(hd, ws_async_send_fn, a);
 }
 
 /* ─── espbrew cluster API: HTTP handlers ────────────────────────────────── */
@@ -1036,8 +1073,16 @@ static void progress_stream_task(void *arg)
             n = snprintf(msg, sizeof(msg),
                          "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":100,\"status\":\"completed\"}",
                          a->job_id);
-            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) { break; }
+            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) {
+                ESP_LOGV(TAG, "progress: failed to send complete message");
+            }
             ws_close_frame_fd(a->hd, a->fd);
+            /* Tear the session down from the httpd task's context so it never
+             * blocks reading another frame once we've signalled completion.
+             * Without this the client's raw TCP close (gorilla's Conn.Close()
+             * sends no WS CLOSE frame) is read as a failed frame header and
+             * logs "Failed to read header byte (socket FD invalid)". */
+            (void)httpd_sess_trigger_close(a->hd, a->fd);
             closed = 1;
             break;
         }
@@ -1045,8 +1090,11 @@ static void progress_stream_task(void *arg)
             n = snprintf(msg, sizeof(msg),
                          "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"%s\"}",
                          a->job_id, err);
-            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) { break; }
+            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) {
+                ESP_LOGV(TAG, "progress: failed to send failed message");
+            }
             ws_close_frame_fd(a->hd, a->fd);
+            (void)httpd_sess_trigger_close(a->hd, a->fd);
             closed = 1;
             break;
         }
@@ -1065,6 +1113,7 @@ static void progress_stream_task(void *arg)
                      a->job_id);
         if (n > 0) ws_send_text_fd(a->hd, a->fd, msg);
         ws_close_frame_fd(a->hd, a->fd);
+        (void)httpd_sess_trigger_close(a->hd, a->fd);
     }
 
     free(a);
