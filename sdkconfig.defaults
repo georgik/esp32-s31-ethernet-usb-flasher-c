@@ -5,7 +5,12 @@
 CONFIG_IDF_TARGET="esp32s31"
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_BT_ENABLED=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+# Wi-Fi provisioning transport.  The default is SoftAP (no BT host needed).
+# Bluetooth LE provisioning is feature-gated in source (components/flasher_net);
+# to re-enable it set CONFIG_FEA_BLE_PROVISIONING=y in that component's kconfig
+# AND enable the BT host below (the BLE scheme needs the Bluedroid stack).
+# CONFIG_BT_ENABLED=y
 CONFIG_HTTPD_WS_SUPPORT=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_SPEED_250M=y

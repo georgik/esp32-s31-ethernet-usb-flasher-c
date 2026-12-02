@@ -43,8 +43,12 @@
 #include "freertos/queue.h"
 #include "freertos/event_groups.h"
 #include "network_provisioning/manager.h"   /* network_prov_mgr_* */
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
 #include "network_provisioning/scheme_ble.h"   /* network_prov_scheme_ble */
 #include "protocomm_ble.h"   /* PROTOCOMM_TRANSPORT_BLE_EVENT / SECURITY_SESSION_EVENT */
+#else
+#include "network_provisioning/scheme_softap.h"   /* network_prov_scheme_softap */
+#endif
 
 static const char *TAG = "flasher_net";
 
@@ -316,8 +320,9 @@ static void eth_event_handler(void *arg, esp_event_base_t event_base,
  *   - NETWORK_PROV_EVENT for the provisioning path (log + drive the LED via the
  *     transport-selection task, retry on credential failure).
  *
- * The provisioning manager (BLE scheme here) runs its own STA under the hood
- * once the credentials arrive, so during provisioning we do NOT call
+ * The provisioning manager runs its own STA under the hood once the
+ * credentials arrive (over whichever transport is selected via
+ * CONFIG_FEA_BLE_PROVISIONING), so during provisioning we do NOT call
  * esp_wifi_connect() ourselves — the manager drives the connect and
  * IP_EVENT_STA_GOT_IP still fires on success.
  */
@@ -348,7 +353,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == NETWORK_PROV_EVENT) {
         switch (event_id) {
         case NETWORK_PROV_START:
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
             ESP_LOGI(TAG, "BLE provisioning started");
+#else
+            ESP_LOGI(TAG, "SoftAP provisioning started");
+#endif
             break;
         case NETWORK_PROV_WIFI_CRED_RECV: {
             const wifi_sta_config_t *cfg = event_data;
@@ -1127,28 +1136,31 @@ void flasher_net_register_ip_hook(void (*hook)(void))
 }
 
 /*
- * Build the provisioning service name.  For the BLE scheme this is the BLE
- * device name advertised during provisioning (the app uses it to identify the
- * board).  Made unique per board from the last three MAC bytes so several
- * boards on a bench each get a distinct name, e.g. "s31-flasher-1A2B3C".
+ * Build the provisioning service name.  For both transports this is what the
+ * phone app discovers: the BLE device name advertised during provisioning, and
+ * the SoftAP access-point SSID.  It starts with the "PROV_" prefix the ESP
+ * provisioning app expects when scanning for the board, then the last three MAC
+ * bytes so several boards on a bench each get a distinct name, e.g.
+ * "PROV_1A2B3C".
  */
 static void get_prov_service_name(char *name, size_t max)
 {
     uint8_t mac[6] = {0};
     if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
-        snprintf(name, max, "s31-flasher-%02X%02X%02X", mac[3], mac[4], mac[5]);
+        snprintf(name, max, "PROV_%02X%02X%02X", mac[3], mac[4], mac[5]);
     } else {
-        snprintf(name, max, "s31-flasher-prov");
+        snprintf(name, max, "PROV-prov");
     }
 }
 
 /*
  * Bring up the Wi-Fi stack used by the fallback transport: the STA netif (to
- * join the provisioned AP).  During BLE provisioning the board advertises over
- * BLE only — no Wi-Fi at all — and the provisioning manager starts/configures
- * the STA itself once the credentials arrive.  We do NOT call esp_wifi_start()
- * here; the transport-selection task starts Wi-Fi once it has decided which
- * Wi-Fi path to take (STA only, since BLE provisioning uses no AP netif).
+ * join the provisioned AP).  During provisioning the board advertises over the
+ * selected transport (BLE or SoftAP) only — no Wi-Fi at all — and the
+ * provisioning manager starts/configures the STA itself once the credentials
+ * arrive.  We do NOT call esp_wifi_start() here; the transport-selection task
+ * starts Wi-Fi once it has decided which Wi-Fi path to take (STA only, since
+ * neither BLE nor SoftAP provisioning uses an AP netif).
  */
 static void flasher_net_wifi_init(void)
 {
@@ -1188,10 +1200,11 @@ static void transport_up(void)
  *      board behaves exactly as before (Ethernet -> DHCP -> HTTP -> flash).
  *   2. Otherwise pick Wi-Fi:
  *        - already provisioned (creds in NVS) -> join the stored AP, or
- *        - not provisioned                     -> BLE provisioning mode, with
- *              the status LED alternating red/blue to tell the operator to
+ *        - not provisioned                     -> provisioning mode, with the
+ *              status LED alternating red/blue to tell the operator to
  *              supply credentials via the phone app (phone stays on its own
- *              Wi-Fi network while provisioning happens over BLE).
+ *              Wi-Fi network while provisioning happens over the selected
+ *              transport: BLE or SoftAP).
  *   3. On IP obtained from whichever path, bring the flasher HTTP server online
  *      (transport_up) and fire the IP hook.
  *
@@ -1233,7 +1246,11 @@ static void transport_selection_task(void *arg)
         ESP_ERROR_CHECK(esp_wifi_start());
         ESP_ERROR_CHECK(esp_wifi_connect());
     } else {
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
         ESP_LOGI(TAG, "Not provisioned; entering BLE provisioning mode");
+#else
+        ESP_LOGI(TAG, "Not provisioned; entering SoftAP provisioning mode");
+#endif
         /* Tell the operator the board can be provisioned: red <=> blue. */
         led_state_set(LED_STATE_PROVISION);
 
@@ -1242,16 +1259,17 @@ static void transport_selection_task(void *arg)
 
         /* SECURITY_1: X25519 key exchange + AES-CTR + a proof-of-possession
          * (the pop string below).  It stops neighbours from eavesdropping the
-         * password or injecting their own creds during the BLE exchange. */
+         * password or injecting their own creds during provisioning. */
         const char *pop = "s31-flasher-pop";
 
         /* Tell the WIFI_EVENT handler that the manager now owns the STA, so it
          * stops calling esp_wifi_connect() (which would abort on ESP_ERR_WIFI_SSID). */
         s_prov_running = true;
 
-        /* Advertise the BLE provisioning service.  The BLE stack is brought up
-         * automatically by the manager (protocomm_ble -> simple_ble) once we
-         * get here, so no explicit esp_bt init is required. */
+        /* Bring up the provisioning transport (BLE GATT or SoftAP HTTP,
+         * selected by CONFIG_FEA_BLE_PROVISIONING).  The transport host stack
+         * is brought up automatically by the manager once we get here, so no
+         * explicit esp_bt / esp_wifi start is required during provisioning. */
         ESP_ERROR_CHECK(network_prov_mgr_start_provisioning(
             NETWORK_PROV_SECURITY_1, (const void *)pop, device_name, NULL));
     }
@@ -1330,10 +1348,12 @@ esp_err_t flasher_net_init(void)
     /* 5. Start DHCP + link. */
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
-    /* 6. Wi-Fi fallback transport + SoftAP provisioning manager.  The HTTP relay
+    /* 6. Wi-Fi fallback transport + provisioning manager.  The HTTP relay
      * server is intentionally NOT started here (see start_flasher_httpd): it is
      * brought up only after a transport has been selected, so it binds the
-     * correct default netif. */
+     * correct default netif.  The provisioning transport (SoftAP by default,
+     * BLE if CONFIG_FEA_BLE_PROVISIONING is set) is transport-agnostic protocomm
+     * under the hood. */
     s_transport_group = xEventGroupCreate();
     if (s_transport_group == NULL) {
         ESP_LOGE(TAG, "failed to create transport event group");
@@ -1342,6 +1362,7 @@ esp_err_t flasher_net_init(void)
 
     flasher_net_wifi_init();
 
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
     /* BLE provisioning scheme (transport-agnostic protocomm under the hood).
      * The BLE host is initialised automatically by the manager (via
      * protocomm_ble -> simple_ble) the first time provisioning starts.
@@ -1356,13 +1377,24 @@ esp_err_t flasher_net_init(void)
         .scheme = network_prov_scheme_ble,
         .scheme_event_handler = NETWORK_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM,
     };
+#else
+    /* SoftAP provisioning scheme (transport-agnostic protocomm under the hood).
+     * The manager brings up a SoftAP access point and starts an embedded HTTP
+     * server; no BT host is required.  This is the default transport. */
+    network_prov_mgr_config_t prov_config = {
+        .scheme = network_prov_scheme_softap,
+        .scheme_event_handler = NETWORK_PROV_EVENT_HANDLER_NONE,
+    };
+#endif
     ESP_ERROR_CHECK(network_prov_mgr_init(prov_config));
     ESP_ERROR_CHECK(esp_event_handler_register(NETWORK_PROV_EVENT, ESP_EVENT_ANY_ID,
                                                wifi_event_handler, NULL));
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
     ESP_ERROR_CHECK(esp_event_handler_register(PROTOCOMM_TRANSPORT_BLE_EVENT, ESP_EVENT_ANY_ID,
                                                wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(PROTOCOMM_SECURITY_SESSION_EVENT, ESP_EVENT_ANY_ID,
                                                wifi_event_handler, NULL));
+#endif
 
     /* 7. Relay the CDC-ACM inbound stream (C3 console) to /c3logs. */
     flasher_net_c3log_set_capture_hook(c3log_capture);
@@ -1375,6 +1407,10 @@ esp_err_t flasher_net_init(void)
         return ESP_FAIL;
     }
 
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
     ESP_LOGI(TAG, "cluster-comms up (eth + wifi + BLE provisioning; HTTP deferred)");
+#else
+    ESP_LOGI(TAG, "cluster-comms up (eth + wifi + SoftAP provisioning; HTTP deferred)");
+#endif
     return ESP_OK;
 }

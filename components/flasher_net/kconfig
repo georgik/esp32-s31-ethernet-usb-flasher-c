@@ -1,0 +1,16 @@
+config FEA_BLE_PROVISIONING
+	bool "Wi-Fi provisioning over Bluetooth LE"
+	default n
+	help
+	  Use Bluetooth LE (network_prov_scheme_ble) as the Wi-Fi fallback
+	  provisioning transport instead of the default SoftAP transport.
+
+	  Enabling this pulls the Bluedroid BLE host (GATT server) and the
+	  network_provisioning BLE scheme into the image, adding roughly 640 KB
+	  to the firmware.  Leave disabled for the default SoftAP transport,
+	  which needs no BT host.
+
+	  To re-enable later: set CONFIG_FEA_BLE_PROVISIONING=y here AND
+	  CONFIG_BT_ENABLED=y in sdkconfig.defaults, because the BLE scheme needs
+	  the BT host.  The transport is selected at compile time via #ifdef, so
+	  the SoftAP path (the default) keeps the image lean.
