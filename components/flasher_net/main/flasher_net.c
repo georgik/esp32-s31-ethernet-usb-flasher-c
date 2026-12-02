@@ -1124,14 +1124,35 @@ void flasher_net_flash_set_state(uint32_t progress, const char *error)
         if (error != NULL && *error != 0) {
             snprintf(s_flash_error, sizeof(s_flash_error), "%s", error);
             s_flash_status = FS_FAILED;
+        } else if (progress > 0) {
+            /* Mid-flash progress: the job is running.  Completion is signalled
+             * EXPLICITLY via flasher_net_flash_complete() once the write loop,
+             * flash_finish and the port teardown are all done, so a phase that
+             * legitimately reaches 100% (notably the ERASE step) is never
+             * mistaken for job completion and never closes the connection early. */
+            s_flash_status = FS_RUNNING;
         } else {
             s_flash_status = FS_CONNECTING;
-            if (progress >= 100) {
-                s_flash_status = FS_COMPLETED;
-            } else if (progress > 0) {
-                s_flash_status = FS_RUNNING;
-            }
         }
+        xSemaphoreGive(s_flash_mutex);
+    }
+}
+
+/*
+ * Signal that the flash job has FULLY completed: the write loop finished,
+ * flash_finish returned, and the port has been torn down.  The progress
+ * WebSocket relays this as the terminal `complete` message and closes the
+ * connection.  Kept separate from flasher_net_flash_set_state() so that any
+ * 100% progress reported mid-flash (the erase step reaches 100% before the
+ * write begins) cannot prematurely close the progress connection.
+ */
+void flasher_net_flash_complete(void)
+{
+    if (s_flash_mutex == NULL) {
+        return;
+    }
+    if (xSemaphoreTake(s_flash_mutex, portMAX_DELAY) == pdTRUE) {
+        s_flash_status = FS_COMPLETED;
         xSemaphoreGive(s_flash_mutex);
     }
 }

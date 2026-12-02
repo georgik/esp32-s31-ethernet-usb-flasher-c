@@ -130,6 +130,17 @@ const uint8_t *flasher_net_flash_get_upload(const char *file_id, size_t *size);
  */
 void flasher_net_flash_set_state(uint32_t progress, const char *error);
 
+/**
+ * @brief Signal that the flash job has fully completed.
+ *
+ * Sets the terminal flash state that the `/progress` WebSocket relays as the
+ * final `complete` message (and closes the connection).  Call this only after
+ * the write loop, flash_finish and the port teardown are all done — NOT when a
+ * mid-flash phase (e.g. erase) merely reaches 100% progress.  See
+ * flasher_net_flash_set_state().
+ */
+void flasher_net_flash_complete(void);
+
 #ifdef __cplusplus
 }
 #endif

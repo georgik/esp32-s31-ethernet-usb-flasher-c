@@ -296,7 +296,11 @@ static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
      * or the target re-enumerates during the reset (it then skips the panicking
      * cdc_acm_host_close). */
     esp_loader_deinit(&loader);
-    flasher_net_flash_set_state(100, NULL);
+    /* Flash is truly done now (write loop + flash_finish + teardown).  Signal
+     * completion EXPLICITLY so the /progress WebSocket relays `complete` and
+     * closes the connection only after the board has finished writing — not
+     * while a mid-flash phase (erase/write) merely reports 100%. */
+    flasher_net_flash_complete();
     led_state_set(LED_STATE_IDLE);   /* status LED: green, waiting for another job */
     ESP_LOGI(FW_TAG, "flash: wrote %" PRIu32 " B total", (uint32_t)written);
     ESP_LOGI(FW_TAG, "flash complete");
