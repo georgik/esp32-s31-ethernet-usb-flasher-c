@@ -210,6 +210,7 @@ static void led_render_task(void *arg)
             case LED_STATE_BOOT:      led_set(C_BOOT,    breath); break;   /* pulsating blue */
             case LED_STATE_OPERATIONAL: led_set(C_OPER,  LED_BRIGHT_MAX); break;
             case LED_STATE_IDLE:      led_set(C_OPER,    LED_BRIGHT_MAX); break;
+            case LED_STATE_ERROR:     led_set(C_PANIC,   cycle_brightness(iter)); break;  /* pulsing red */
             case LED_STATE_PANIC:     led_set(C_PANIC,   LED_BRIGHT_MAX); break;
             case LED_STATE_ERASE:     led_set(C_ERASE,   breath);         break;
             case LED_STATE_FLASH: /* rotating rainbow */
