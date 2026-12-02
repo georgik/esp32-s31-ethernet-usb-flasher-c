@@ -11,3 +11,9 @@ CONFIG_SERIAL_FLASHER_PORT_USB_CDC_ACM=y
 # chosen in wiki/s31-wifi-provisioning.md. SECURITY_2 stays enabled too so the
 # component builds both code paths.
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1=y
+# Wi-Fi provisioning adds the Wi-Fi stack (protocomm / wpa_supplicant / mbedtls),
+# pushing the app image past 1 MB.  Use the large single-app partition table
+# (factory = 1500K) so the image fits on the 2 MB flash; the small single-app
+# table (factory = 1 MB) overflows.  Persisted here so a fresh build on any
+# machine selects the large layout (idf.py reconfigure reads this file).
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
