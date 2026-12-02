@@ -1167,6 +1167,16 @@ static void flasher_net_wifi_init(void)
     /* STA netif: join a stored AP when already provisioned. */
     esp_netif_create_default_wifi_sta();
 
+    /*
+     * AP netif: REQUIRED for SoftAP provisioning.  The network_provisioning
+     * SoftAP scheme brings up the access point, but the SoftAP DHCP server
+     * that hands the phone an address is bound to the AP netif.  Without it
+     * the AP comes up (phones can associate) yet hands out no lease, so the
+     * provisioning app never gets an address and gives up.  Harmless for the
+     * BLE path, and dormant while the device is in pure STA mode.
+     */
+    esp_netif_create_default_wifi_ap();
+
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
@@ -1351,9 +1361,10 @@ esp_err_t flasher_net_init(void)
     /* 6. Wi-Fi fallback transport + provisioning manager.  The HTTP relay
      * server is intentionally NOT started here (see start_flasher_httpd): it is
      * brought up only after a transport has been selected, so it binds the
-     * correct default netif.  The provisioning transport (SoftAP by default,
-     * BLE if CONFIG_FEA_BLE_PROVISIONING is set) is transport-agnostic protocomm
-     * under the hood. */
+     * correct default netif.  The SoftAP scheme needs the AP netif created in
+     * flasher_net_wifi_init() (it owns the SoftAP DHCP server that gives the
+     * phone its address); the BLE scheme ignores it.  Either transport is
+     * transport-agnostic protocomm under the hood. */
     s_transport_group = xEventGroupCreate();
     if (s_transport_group == NULL) {
         ESP_LOGE(TAG, "failed to create transport event group");
