@@ -74,6 +74,16 @@ static const rgb_t C_REBOOT  = {  95,  95, 95 }; /* white  */
 static const rgb_t C_PANIC   = { 120,  10,  0 }; /* red    */
 static const rgb_t C_OFF     = {   0,   0,  0 }; /* off    */
 
+/* Provisioning-mode blink colours.  The pixel alternates between red and blue
+ * so an operator walking up to an unprovisioned board can immediately see that
+ * it needs Wi-Fi credentials supplied. */
+static const rgb_t C_PROV_RED  = { 120,  10,   0 }; /* red    */
+static const rgb_t C_PROV_BLUE = {  12,  12,  90 }; /* blue   */
+
+/* Alternate the red/blue provisioning blink every this many render frames.
+ * At LED_REFRESH_MS/frame a step of 10 is ~200 ms per colour. */
+#define LED_PROV_TOGGLE_ITERS 10
+
 /* ─── state ─────────────────────────────────────────────────────────────── */
 static led_strip_handle_t s_led = NULL;
 static SemaphoreHandle_t  s_lock = NULL;
@@ -210,6 +220,11 @@ static void led_render_task(void *arg)
             case LED_STATE_BOOT:      led_set(C_BOOT,    breath); break;   /* pulsating blue */
             case LED_STATE_OPERATIONAL: led_set(C_OPER,  LED_BRIGHT_MAX); break;
             case LED_STATE_IDLE:      led_set(C_OPER,    LED_BRIGHT_MAX); break;
+            case LED_STATE_PROVISION:   /* alternating red <=> blue */
+                led_set((iter / LED_PROV_TOGGLE_ITERS) % 2
+                            ? C_PROV_RED : C_PROV_BLUE, LED_BRIGHT_MAX);
+                break;
+
             case LED_STATE_ERROR:     led_set(C_PANIC,   cycle_brightness(iter)); break;  /* pulsing red */
             case LED_STATE_PANIC:     led_set(C_PANIC,   LED_BRIGHT_MAX); break;
             case LED_STATE_ERASE:     led_set(C_ERASE,   breath);         break;

@@ -30,6 +30,7 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_rom_sys.h"   /* esp_rom_printf: raw UART echo / heartbeat */
+#include "nvs_flash.h"     /* NVS: stores Wi-Fi credentials for network_provisioning */
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -48,9 +49,10 @@ static const char *TAG = "s31_flash";
 static const char *FW_TAG = "fw";
 
 /*
- * Fired by flasher_net once the Ethernet DHCP lease is obtained.  The board is
- * now reachable on the cluster, so the status LED goes from boot (blue) to
- * operational (green).
+ * Fired by flasher_net once a transport (Ethernet or Wi-Fi) has obtained an IP.
+ * The board is now reachable on the cluster, so the status LED goes from boot
+ * (blue) to operational (green).  Registered before flasher_net_init() so the
+ * transport-selection task can call it as soon as it comes online.
  */
 static void dhcp_ready(void)
 {
@@ -345,16 +347,26 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "=== S31 -> C3 USB flasher (esp-serial-flasher C port) ===");
 
-    /* Bring up cluster-comms first: Ethernet + /logs + /c3logs, and redirect
-     * esp_log into the ring buffer that /logs serves.  This makes the whole
-     * esp_loader path (connect -> SYNC -> flash) observable from the cluster. */
-    ESP_LOGI(TAG, "initialising cluster-comms (Ethernet + HTTP relay)");
-    ESP_ERROR_CHECK(flasher_net_init());
+    /* NVS first: the Wi-Fi provisioning manager stores credentials there, so it
+     * must be initialised before flasher_net_init() brings up the manager. */
+    ESP_LOGI(TAG, "initialising NVS");
+    ESP_ERROR_CHECK(nvs_flash_init());
 
-    /* Fire the status LED to "operational" once DHCP hands us an IP, and bring
-     * up the onboard WS2812 (shows BOOT / blue until then). */
-    flasher_net_register_ip_hook(dhcp_ready);
+    /* Bring up the onboard WS2812 first (shows BOOT / blue) so the transport-
+     * selection task can drive it as soon as flasher_net_init() creates it. */
     ESP_ERROR_CHECK(led_state_init());
+
+    /* Fire the status LED to "operational" once a transport has an IP.  Registered
+     * before flasher_net_init() so the transport-selection task can call it. */
+    flasher_net_register_ip_hook(dhcp_ready);
+
+    /* Bring up cluster-comms: Ethernet + Wi-Fi + SoftAP provisioning, then start
+     * the transport-selection task.  The esp_http_server relay (/logs, /c3logs,
+     * and the espbrew flash API) is started by that task once a transport is up,
+     * so the whole esp_loader path (connect -> SYNC -> flash) stays observable
+     * from the cluster regardless of transport. */
+    ESP_LOGI(TAG, "initialising cluster-comms (Ethernet + Wi-Fi + HTTP relay)");
+    ESP_ERROR_CHECK(flasher_net_init());
 
     /* Install the USB host driver (once). */
     ESP_LOGI(TAG, "installing USB host");

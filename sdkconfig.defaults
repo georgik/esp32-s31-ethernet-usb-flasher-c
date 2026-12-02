@@ -7,3 +7,7 @@ CONFIG_HTTPD_WS_SUPPORT=y
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_SPEED_250M=y
 CONFIG_SERIAL_FLASHER_PORT_USB_CDC_ACM=y
+# Wi-Fi provisioning security: enable SECURITY_1 (X25519 + AES-CTR + PoP),
+# chosen in wiki/s31-wifi-provisioning.md. SECURITY_2 stays enabled too so the
+# component builds both code paths.
+CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1=y

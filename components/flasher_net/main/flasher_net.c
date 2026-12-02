@@ -29,22 +29,47 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_eth.h"
+#include "esp_wifi.h"      /* Wi-Fi STA / SoftAP provisioning transport */
 #include "esp_http_server.h"
 #include "esp_psram.h"      /* PSRAM staging for uploaded firmware */
 #include "esp_heap_caps.h"  /* heap_caps_get_free_heap_size: free PSRAM specifically */
 #include "esp_rom_sys.h"   /* esp_rom_printf: raw UART, bypasses esp_log_set_vprintf */
+#include "nvs_flash.h"     /* NVS: stores Wi-Fi credentials used by network_provisioning */
 #include "flasher_net.h"   /* public cluster-API declarations */
+#include "led_state.h"     /* led_state_set() + LED_STATE_* (transport feedback) */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include "freertos/event_groups.h"
+#include "network_provisioning/manager.h"   /* network_prov_mgr_* */
+#include "network_provisioning/scheme_softap.h"  /* network_prov_scheme_softap */
 
 static const char *TAG = "flasher_net";
 
-/* Optional application hook fired once the Ethernet DHCP lease is obtained
- * (see the IP_EVENT_ETH_GOT_IP handler).  Used, for example, to flip the
- * onboard status LED to "operational". */
+/* Optional application hook fired once a transport has an IP (see the transport-
+ * selection task below).  Used, for example, to flip the onboard status LED to
+ * "operational". */
 static void (*s_ip_hook)(void) = NULL;
+
+/*
+ * Transport-selection state.  The board prefers Ethernet (the cable is plug-and-
+ * play and matches the espbrew cluster design) but, when no link is present,
+ * falls back to Wi-Fi: join stored creds if already provisioned, otherwise enter
+ * SoftAP provisioning mode.  Each transport raises its own bit in this event
+ * group once it has an IP; the transport-selection task (see below) waits on
+ * them.  The first transport to come up wins and is sticky (no hot-swapping),
+ * which keeps a single active IP and avoids netif churn.
+ */
+#define TRANSPORT_ETH_CONNECTED  BIT0   /* IP_EVENT_ETH_GOT_IP                     */
+#define TRANSPORT_STA_CONNECTED  BIT1   /* IP_EVENT_STA_GOT_IP / prov success      */
+
+/* How long (ms) the bootstrap waits for an Ethernet link before falling back to
+ * Wi-Fi.  ~8 s: long enough to catch a link that comes up on power-up, short
+ * enough that a cable-less board reaches provisioning mode quickly. */
+#define ETH_LINK_TIMEOUT_MS  (8000)
+
+static EventGroupHandle_t s_transport_group;
 
 /* ─── S31 coreboard RGMII / MDIO pinmap ──────────────────────────────────── */
 /* Source of truth: esp32-s31-coreboard/src/ethernet.rs (rgmii_pins!). */
@@ -267,9 +292,70 @@ static void eth_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_ETH_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "Ethernet got IP  IPSTR", IP2STR(&ev->ip_info.ip));
-        /* Flag to any observer (e.g. the status LED) that the board is up. */
-        if (s_ip_hook != NULL) {
-            s_ip_hook();
+        /* Tell the transport-selection task the Ethernet transport is up. */
+        xEventGroupSetBits(s_transport_group, TRANSPORT_ETH_CONNECTED);
+    }
+}
+
+/*
+ * Wi-Fi / provisioning event handler.  Covers three bases:
+ *   - WIFI_EVENT for the already-provisioned path (connect the stored AP).
+ *   - IP_EVENT_STA_GOT_IP for the same path (raise the STA transport bit).
+ *   - NETWORK_PROV_EVENT for the provisioning path (log + drive the LED via the
+ *     transport-selection task, retry on credential failure).
+ *
+ * The SoftAP provisioning scheme runs its own STA under the hood while it is
+ * active, so during provisioning we do NOT call esp_wifi_connect() ourselves —
+ * the manager drives the connect and IP_EVENT_STA_GOT_IP still fires on success.
+ */
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data)
+{
+    (void)arg;
+    if (event_base == WIFI_EVENT) {
+        if (event_id == WIFI_EVENT_STA_START) {
+            /* Already-provisioned path: connect to the stored AP. */
+            ESP_ERROR_CHECK(esp_wifi_connect());
+        } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            /* (Re)connect on drop / after the manager hands off after prov. */
+            ESP_ERROR_CHECK(esp_wifi_connect());
+        }
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "WiFi STA got IP  IPSTR", IP2STR(&ev->ip_info.ip));
+        xEventGroupSetBits(s_transport_group, TRANSPORT_STA_CONNECTED);
+    } else if (event_base == NETWORK_PROV_EVENT) {
+        switch (event_id) {
+        case NETWORK_PROV_START:
+            ESP_LOGI(TAG, "Wi-Fi provisioning started (SoftAP)");
+            break;
+        case NETWORK_PROV_WIFI_CRED_RECV: {
+            const wifi_sta_config_t *cfg = event_data;
+            ESP_LOGI(TAG, "Received Wi-Fi credentials"
+                     "\n\tSSID     : %.*s\n\tPassword : %.*s",
+                     (int)sizeof(cfg->ssid), (const char *)cfg->ssid,
+                     (int)sizeof(cfg->password), (const char *)cfg->password);
+            break;
+        }
+        case NETWORK_PROV_WIFI_CRED_SUCCESS:
+            ESP_LOGI(TAG, "Wi-Fi provisioning successful");
+            break;
+        case NETWORK_PROV_WIFI_CRED_FAIL: {
+            network_prov_wifi_sta_fail_reason_t *reason = event_data;
+            const char *why = (*reason == NETWORK_PROV_WIFI_STA_AUTH_ERROR)
+                              ? "AP authentication failed"
+                              : "AP not found";
+            ESP_LOGE(TAG, "Wi-Fi provisioning failed (%s); restarting", why);
+            /* Restart the provisioning state machine (keeps the LED on the
+             * red/blue provisioning blink the task already set). */
+            network_prov_mgr_reset_wifi_sm_state_on_failure();
+            break;
+        }
+        case NETWORK_PROV_END:
+            ESP_LOGI(TAG, "Wi-Fi provisioning stopped");
+            break;
+        default:
+            break;
         }
     }
 }
@@ -408,7 +494,15 @@ static esp_err_t httpd_handler_index(httpd_req_t *r)
     return ESP_OK;
 }
 
-static httpd_handle_t start_httpd(void)
+/*
+ * Start the flasher's esp_http_server.  This is called *after* a transport has
+ * been selected (see transport_selection_task), not at board init:
+ * esp_http_server binds the default network interface at install time, and that
+ * default netif changes as the transport changes (SoftAP AP during provisioning
+ * -> STA after, or Ethernet).  Starting here keeps a single, stable server
+ * bound to the transport that actually carries the espbrew cluster traffic.
+ */
+static httpd_handle_t start_flasher_httpd(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true; /* keep serving long-running /logs fetches */
@@ -1008,6 +1102,139 @@ void flasher_net_register_ip_hook(void (*hook)(void))
     s_ip_hook = hook;
 }
 
+/*
+ * Build the SoftAP provisioning SSID.  Made unique per board from the last three
+ * MAC bytes so several boards on a bench each get a distinct AP name, e.g.
+ * "s31-flasher-1A2B3C".
+ */
+static void get_prov_service_name(char *name, size_t max)
+{
+    uint8_t mac[6] = {0};
+    if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
+        snprintf(name, max, "s31-flasher-%02X%02X%02X", mac[3], mac[4], mac[5]);
+    } else {
+        snprintf(name, max, "s31-flasher-prov");
+    }
+}
+
+/*
+ * Bring up the Wi-Fi stack used by the fallback transport: the STA netif (to
+ * join a provisioned AP) and the AP netif (the SoftAP provisioning broadcast
+ * SSID).  The provisioning manager then drives the rest.  We do NOT call
+ * esp_wifi_start() here — the transport-selection task starts Wi-Fi once it has
+ * decided which Wi-Fi path to take, so the mode (APSTA during prov, STA only
+ * when already provisioned) is set correctly.
+ */
+static void flasher_net_wifi_init(void)
+{
+    /* STA netif: join a stored AP when already provisioned. */
+    esp_netif_create_default_wifi_sta();
+    /* AP netif: the SoftAP provisioning SSID. */
+    esp_netif_create_default_wifi_ap();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                               wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                               wifi_event_handler, NULL));
+    ESP_LOGI(TAG, "Wi-Fi stack initialised (STA + SoftAP)");
+}
+
+/*
+ * Called once a transport has an IP.  Starts the (deferred) flasher HTTP server,
+ * moves the status LED to operational green, and fires the application IP hook.
+ * This is the single point where the espbrew endpoints come online, regardless
+ * of whether the transport is Ethernet or Wi-Fi.
+ */
+static void transport_up(void)
+{
+    ESP_LOGI(TAG, "transport up; starting flasher HTTP server");
+    start_flasher_httpd();
+    led_state_set(LED_STATE_OPERATIONAL);
+    if (s_ip_hook != NULL) {
+        s_ip_hook();
+    }
+}
+
+/*
+ * Transport-selection task.  The board's single entry to "get online":
+ *
+ *   1. Wait up to ETH_LINK_TIMEOUT_MS for an Ethernet link.  If it arrives, the
+ *      board behaves exactly as before (Ethernet -> DHCP -> HTTP -> flash).
+ *   2. Otherwise pick Wi-Fi:
+ *        - already provisioned (creds in NVS) -> join the stored AP, or
+ *        - not provisioned                     -> SoftAP provisioning mode, with
+ *              the status LED alternating red/blue to tell the operator to
+ *              supply credentials.
+ *   3. On IP obtained from whichever path, bring the flasher HTTP server online
+ *      (transport_up) and fire the IP hook.
+ *
+ * The first transport to come up is sticky; we never hot-swap transports, which
+ * keeps a single active IP and avoids netif churn.
+ */
+static void transport_selection_task(void *arg)
+{
+    (void)arg;
+
+    /* Prefer Ethernet: wait for its link within the timeout window. */
+    int bits = xEventGroupWaitBits(s_transport_group, TRANSPORT_ETH_CONNECTED,
+                                   pdTRUE, pdFALSE, pdMS_TO_TICKS(ETH_LINK_TIMEOUT_MS));
+    if (bits & TRANSPORT_ETH_CONNECTED) {
+        ESP_LOGI(TAG, "Ethernet link up; using Ethernet transport");
+        transport_up();
+        /* Bootstrap task: nothing else to do once a transport is up.  We must
+         * not return here (FreeRTOS aborts a task that does), so delete
+         * ourselves and free the stack. */
+        vTaskDelete(NULL);
+    }
+    ESP_LOGI(TAG, "No Ethernet link; falling back to Wi-Fi");
+
+    /* Wi-Fi path: join stored creds if provisioned, else enter provisioning. */
+    bool provisioned = false;
+    esp_err_t ret = network_prov_mgr_is_wifi_provisioned(&provisioned);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "is_wifi_provisioned failed (%s); assuming unprovisioned",
+                 esp_err_to_name(ret));
+        provisioned = false;
+    }
+
+    if (provisioned) {
+        ESP_LOGI(TAG, "Wi-Fi already provisioned; joining stored AP");
+        /* The manager is not needed when already provisioned: release its
+         * resources and run pure STA. */
+        network_prov_mgr_deinit();
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+        ESP_ERROR_CHECK(esp_wifi_start());
+        ESP_ERROR_CHECK(esp_wifi_connect());
+    } else {
+        ESP_LOGI(TAG, "Not provisioned; entering SoftAP provisioning mode");
+        /* Tell the operator the board can be provisioned: red <=> blue. */
+        led_state_set(LED_STATE_PROVISION);
+
+        char ssid[32];
+        get_prov_service_name(ssid, sizeof(ssid));
+
+        /* SECURITY_1: X25519 key exchange + AES-CTR + a proof-of-possession
+         * (the pop string below).  It stops neighbours from eavesdropping the
+         * password or injecting their own creds during provisioning. */
+        const char *pop = "s31-flasher-pop";
+
+        ESP_ERROR_CHECK(network_prov_mgr_start_provisioning(
+            NETWORK_PROV_SECURITY_1, (const void *)pop, ssid, NULL));
+    }
+
+    /* Block until the STA transport has an IP (either the joined AP or the
+     * freshly-provisioned one). */
+    xEventGroupWaitBits(s_transport_group, TRANSPORT_STA_CONNECTED,
+                        pdTRUE, pdFALSE, portMAX_DELAY);
+    transport_up();
+    /* Bootstrap task: delete ourselves once the transport is up (see the
+     * Ethernet branch above). */
+    vTaskDelete(NULL);
+}
+
 esp_err_t flasher_net_init(void)
 {
     /* Ring-buffer locks. */
@@ -1072,13 +1299,40 @@ esp_err_t flasher_net_init(void)
     /* 5. Start DHCP + link. */
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
-    /* 6. HTTP relay server. */
-    httpd_handle_t httpd_server = start_httpd();
-    (void)httpd_server;
+    /* 6. Wi-Fi fallback transport + SoftAP provisioning manager.  The HTTP relay
+     * server is intentionally NOT started here (see start_flasher_httpd): it is
+     * brought up only after a transport has been selected, so it binds the
+     * correct default netif. */
+    s_transport_group = xEventGroupCreate();
+    if (s_transport_group == NULL) {
+        ESP_LOGE(TAG, "failed to create transport event group");
+        return ESP_FAIL;
+    }
+
+    flasher_net_wifi_init();
+
+    /* SoftAP provisioning scheme (transport-agnostic protocomm under the hood).
+     * We use the default event loop (NETWORK_PROV_EVENT_HANDLER_NONE) and handle
+     * the NETWORK_PROV_EVENT events in wifi_event_handler(). */
+    network_prov_mgr_config_t prov_config = {
+        .scheme = network_prov_scheme_softap,
+        .scheme_event_handler = NETWORK_PROV_EVENT_HANDLER_NONE,
+    };
+    ESP_ERROR_CHECK(network_prov_mgr_init(prov_config));
+    ESP_ERROR_CHECK(esp_event_handler_register(NETWORK_PROV_EVENT, ESP_EVENT_ANY_ID,
+                                               wifi_event_handler, NULL));
 
     /* 7. Relay the CDC-ACM inbound stream (C3 console) to /c3logs. */
     flasher_net_c3log_set_capture_hook(c3log_capture);
 
-    ESP_LOGI(TAG, "cluster-comms up (eth + /logs + /c3logs)");
+    /* 8. Transport-selection task: prefer Ethernet, else Wi-Fi (join or
+     * provision).  Created last so all the stacks above are ready. */
+    if (pdTRUE != xTaskCreate(transport_selection_task, "transport_sel", 6144,
+                              NULL, 8, NULL)) {
+        ESP_LOGE(TAG, "failed to create transport-selection task");
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "cluster-comms up (eth + wifi + provisioning; HTTP deferred)");
     return ESP_OK;
 }
