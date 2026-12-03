@@ -7,6 +7,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include "esp_http_server.h"   /* httpd_uri_t: used by flasher_net_register_uri_handler() */
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +68,19 @@ void flasher_net_c3log_set_capture_hook(void (*hook)(const uint8_t *data, size_t
  * @param[in] hook  function called with no arguments; may be NULL.
  */
 void flasher_net_register_ip_hook(void (*hook)(void));
+
+/**
+ * @brief Register an extra URI handler on the running flasher HTTP server.
+ *
+ * Lets a feature-gated companion component (e.g. the camera_server on the
+ * Korvo board) add its own endpoints to the SAME esp_http_server instance that
+ * serves the flasher relay, so one server serves every board regardless of
+ * transport.  Safe to call once, after flasher_net_init() has started the
+ * server; a no-op (with a warning) if called too early.
+ *
+ * @param[in] uri  the handler to register (see esp_http_server httpd_uri_t).
+ */
+void flasher_net_register_uri_handler(const httpd_uri_t *uri);
 
 /*
  * espbrew cluster flash API.

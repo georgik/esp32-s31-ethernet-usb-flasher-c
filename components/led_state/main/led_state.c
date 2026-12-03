@@ -7,9 +7,13 @@
 /*
  * Onboard status LED for the S31 -> C3 flasher.
  *
- * A single WS2812 RGB pixel (on GPIO60, driven by RMT channel 0) shows the
+ * A single WS2812 RGB pixel (on a board-specific GPIO via RMT channel 0,
+ * selected at compile time via CONFIG_FEA_CAMERA — see LED_GPIO below) shows the
  * flasher's state at a low brightness so it does not blind an operator sitting
  * next to the board:
+ *
+ *   - Korvo-1        : GPIO37
+ *   - S31 coreboard  : GPIO60 (via a BSS138 level shifter)
  *
  *   blue   - boot
  *   green  - operational (DHCP acquired) / idle after a flash
@@ -43,7 +47,16 @@
 #define LED_TAG "led_state"
 
 /* ─── hardware ──────────────────────────────────────────────────────────── */
-#define LED_GPIO         60   /* WS2812 data line (S31 coreboard, via BSS138 shifter) */
+/* WS2812 data line.  The pixel sits on a different pin per board, selected at
+ * compile time so a single source tree builds both:
+ *   - Korvo-1   -> GPIO37  (CONFIG_FEA_CAMERA is the Korvo-only feature gate)
+ *   - S31 coreboard -> GPIO60 (via a BSS138 shifter)
+ */
+#if defined(CONFIG_FEA_CAMERA)
+#define LED_GPIO 37   /* WS2812 data line (ESP32-S31 Korvo-1) */
+#else
+#define LED_GPIO 60   /* WS2812 data line (S31 coreboard, via BSS138 shifter) */
+#endif
 #define LED_LED_COUNT    1    /* single pixel                                          */
 
 /* Peak brightness.  ~5% of full (255) — the onboard WS2812 is a very bright LED,

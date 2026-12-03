@@ -1,0 +1,15 @@
+# Per-board defconfig for the ESP32-S31 Korvo-1 board (no Ethernet).
+#
+# This is a MINIMAL override file — it only lists the options that differ from
+# sdkconfig.defaults.  Everything else is inherited from sdkconfig.defaults.
+# It is merged AFTER sdkconfig.defaults when building:
+#
+#     idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.korvo" build
+#
+# The Korvo-1 has NO Ethernet, so the Ethernet transport is disabled and the
+# firmware uses Wi-Fi / SoftAP provisioning exclusively.  The Korvo has a DVP
+# camera, enabled below (CONFIG_FEA_CAMERA=y) which activates the camera_server
+# component (components/camera_server) and pulls esp_driver_cam + esp_driver_jpeg
+# (self-contained, esp32s31-capable — no managed esp_camera/esp_video needed).
+CONFIG_FEA_TRANSPORT_ETH=n
+CONFIG_FEA_CAMERA=y

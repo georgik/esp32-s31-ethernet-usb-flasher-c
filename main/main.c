@@ -45,6 +45,10 @@
 
 #include "led_state.h"   /* onboard WS2812 status LED (GPIO60) */
 
+#if CONFIG_FEA_CAMERA
+#include "camera_server.h" /* on-board DVP camera (Korvo only, feature-gated) */
+#endif
+
 static const char *TAG = "s31_flash";
 static const char *FW_TAG = "fw";
 
@@ -371,6 +375,15 @@ void app_main(void)
      * from the cluster regardless of transport. */
     ESP_LOGI(TAG, "initialising cluster-comms (Ethernet + Wi-Fi + HTTP relay)");
     ESP_ERROR_CHECK(flasher_net_init());
+
+#if CONFIG_FEA_CAMERA
+    /* On-board DVP camera (ESP32-S31 Korvo-1 only, gated by CONFIG_FEA_CAMERA).
+     * Bring up the camera and register espbrew's /api/v1/cameras* endpoints on
+     * the flasher server that flasher_net_init() just started.  Non-fatal: the
+     * flasher relay keeps working even if the camera fails to come up. */
+    ESP_LOGI(TAG, "initialising on-board camera (Korvo)");
+    ESP_ERROR_CHECK_WITHOUT_ABORT(camera_server_init());
+#endif
 
     /* Install the USB host driver (once). */
     ESP_LOGI(TAG, "installing USB host");

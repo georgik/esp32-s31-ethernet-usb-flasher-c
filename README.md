@@ -69,6 +69,7 @@ uploaded C3 image is staged in PSRAM before flashing.
 ├── components/
 │   ├── esp-serial-flasher/     # vendored Espressif download-protocol library
 │   ├── flasher_net/            # Ethernet + HTTP/WS cluster API + flash job queue
+│   ├── camera_server/          # espbrew camera API (Korvo-1 DVP cam; FEA_CAMERA-gated)
 │   └── led_state/              # onboard WS2812 status-LED state machine (GPIO60)
 └── managed_components/         # idf-component-manager packages (usb_host_*, led_strip)
 ```

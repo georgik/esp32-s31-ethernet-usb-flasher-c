@@ -87,8 +87,20 @@ static bool s_prov_running = false;
 
 static EventGroupHandle_t s_transport_group;
 
+/* The running flasher HTTP server.  Remembered so the feature-gated
+ * camera_server component can register its /api/v1/cameras* handlers on the
+ * same esp_http_server instance. */
+static httpd_handle_t s_httpd = NULL;
+
 /* ─── S31 coreboard RGMII / MDIO pinmap ──────────────────────────────────── */
 /* Source of truth: esp32-s31-coreboard/src/ethernet.rs (rgmii_pins!). */
+/*
+ * Core-board ONLY.  The ESP32-S31 Korvo-1 has no Ethernet, so when
+ * CONFIG_FEA_TRANSPORT_ETH is off these defines are unused and the whole EMAC
+ * path (eth_init, the netif glue, esp_eth_start, the transport-selection ETH
+ * wait) is compiled out — see flasher_net_init() and transport_selection_task().
+ */
+#if defined(CONFIG_FEA_TRANSPORT_ETH)
 #define ETH_RX_CLK_GPIO   14   /* RX_CLK  */
 #define ETH_TX_CLK_GPIO   13   /* TX_CLK  */
 #define ETH_RX_CTL_GPIO   15   /* RX_CTL  */
@@ -104,6 +116,7 @@ static EventGroupHandle_t s_transport_group;
 #define ETH_MDC_GPIO       5   /* MDC     */
 #define ETH_MDIO_GPIO      6   /* MDIO    */
 #define ETH_PHY_RST_GPIO   7   /* PHY reset, active low */
+#endif /* CONFIG_FEA_TRANSPORT_ETH */
 
 /* Ring-buffer capacity for the two relayed log streams. */
 #define LOG_RING_SIZE   (64 * 1024)
@@ -228,6 +241,7 @@ static int log_vprintf(const char *fmt, va_list args)
 }
 
 /* ─── Ethernet ───────────────────────────────────────────────────────────── */
+#if defined(CONFIG_FEA_TRANSPORT_ETH)
 static esp_err_t eth_init(esp_eth_handle_t *eth_handle_out)
 {
     ESP_LOGI(TAG, "diag: eth_init entry (RGMII)");
@@ -313,6 +327,7 @@ static void eth_event_handler(void *arg, esp_event_base_t event_base,
         xEventGroupSetBits(s_transport_group, TRANSPORT_ETH_CONNECTED);
     }
 }
+#endif /* CONFIG_FEA_TRANSPORT_ETH */
 
 /*
  * Wi-Fi / provisioning event handler.  Covers three bases:
@@ -552,12 +567,25 @@ static httpd_handle_t start_flasher_httpd(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true; /* keep serving long-running /logs fetches */
+    /*
+     * Default max_uri_handlers is only 8.  The flasher relay registers 7 of its
+     * own handlers here, the camera_server adds /api/v1/cameras* on Korvo, and
+     * the network_provisioning SoftAP scheme registers ~5 endpoints
+     * (/session, /prov/scan, /prov/config, /prov/ctrl, version) onto the SAME
+     * shared server (see the &s_httpd glue in transport_selection_task). 8 is
+     * far too few -> ESP_ERR_HTTPD_HANDLERS_FULL -> prov aborts.  Bump it with
+     * headroom so all three coexist on one port-80 listener.
+     */
+    config.max_uri_handlers = 24;
     /* Enable custom URI matching so the /api/v1/flash/{job_id}/progress
      * endpoint (opaque job id) can be matched alongside the exact handlers. */
     config.uri_match_fn = progress_uri_match;
 
     httpd_handle_t server = NULL;
     ESP_ERROR_CHECK(httpd_start(&server, &config));
+    /* Remember the handle so the feature-gated camera_server component can
+     * register its /api/v1/cameras* handlers on the same server. */
+    s_httpd = server;
 
     static const httpd_uri_t logs = {
         .uri = "/logs", .method = HTTP_GET, .handler = httpd_handler_logs,
@@ -592,6 +620,29 @@ static httpd_handle_t start_flasher_httpd(void)
 
     ESP_LOGI(TAG, "HTTP server up on port %d", config.server_port);
     return server;
+}
+
+/*
+ * Register an extra URI handler on the running flasher HTTP server.
+ *
+ * Used by the feature-gated camera_server component to add its
+ * /api/v1/cameras and /api/v1/cameras/capture endpoints to the SAME
+ * esp_http_server instance that serves the flasher relay, so a single server
+ * (bound to INADDR_ANY) serves every board regardless of transport.  Safe to
+ * call once, after flasher_net_init() has started the server.  No-op (with a
+ * warning) if called before the server exists.
+ */
+void flasher_net_register_uri_handler(const httpd_uri_t *uri)
+{
+    if (uri == NULL) {
+        return;
+    }
+    if (s_httpd == NULL) {
+        ESP_LOGE(TAG, "register_uri_handler: httpd not started yet");
+        return;
+    }
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, uri));
+    ESP_LOGI(TAG, "registered extra handler %s", uri->uri);
 }
 
 /* ─── espbrew cluster API: helpers ──────────────────────────────────────── */
@@ -1379,6 +1430,7 @@ static void transport_selection_task(void *arg)
 {
     (void)arg;
 
+#if defined(CONFIG_FEA_TRANSPORT_ETH)
     /* Prefer Ethernet: wait for its link within the timeout window. */
     int bits = xEventGroupWaitBits(s_transport_group, TRANSPORT_ETH_CONNECTED,
                                    pdTRUE, pdFALSE, pdMS_TO_TICKS(ETH_LINK_TIMEOUT_MS));
@@ -1391,6 +1443,14 @@ static void transport_selection_task(void *arg)
         vTaskDelete(NULL);
     }
     ESP_LOGI(TAG, "No Ethernet link; falling back to Wi-Fi");
+#else
+    /* Korvo has no Ethernet (CONFIG_FEA_TRANSPORT_ETH=n): skip straight to the
+     * Wi-Fi / provisioning transport. */
+    (void)TRANSPORT_ETH_CONNECTED;
+    (void)ETH_LINK_TIMEOUT_MS;
+    (void)s_transport_group;
+    ESP_LOGI(TAG, "No Ethernet on this board; using Wi-Fi transport");
+#endif
 
     /* Wi-Fi path: join stored creds if provisioned, else enter provisioning. */
     bool provisioned = false;
@@ -1430,6 +1490,37 @@ static void transport_selection_task(void *arg)
         /* Tell the WIFI_EVENT handler that the manager now owns the STA, so it
          * stops calling esp_wifi_connect() (which would abort on ESP_ERR_WIFI_SSID). */
         s_prov_running = true;
+
+        /* The main flasher HTTP relay already owns port 80 — it was started once
+         * at boot in start_flasher_httpd() and its handle is held in s_httpd —
+         * and esp_http_server cannot run two listeners on the same port.  On the
+         * Ethernet coreboard this provisioning path is normally never reached,
+         * but the ethernet-less Korvo-1 board enters SoftAP provisioning on every
+         * boot, so the network_provisioning SoftAP scheme would try to open a
+         * SECOND port-80 listener and fail (that ESP_FAIL was aborting here).
+         * Hand it the existing flasher httpd handle so its provisioning endpoints
+         * (/session, /prov/…) register on the SAME server instead — no second
+         * listener, no port clash.  The BLE scheme ignores this (it uses GATT,
+         * not HTTP).  This API must be called before
+         * network_prov_mgr_start_provisioning(). */
+#if !defined(CONFIG_FEA_BLE_PROVISIONING)
+        if (s_httpd != NULL) {
+            /*
+             * The network_provisioning SoftAP scheme registers its /session,
+             * /prov/... endpoints via protocomm_httpd. protocomm_httpd_start()
+             * runs in the ext_handle_provided path here, which sets
+             *     pc->priv = config->data.handle;
+             * but protocomm_httpd_add_endpoint() DEREFERENCES pc->priv:
+             *     httpd_handle_t *server = (httpd_handle_t *) pc_httpd->priv;
+             *     httpd_register_uri_handler(*server, ...);
+             * so pc->priv MUST be a pointer-to-slot whose contents are the
+             * actual handle. Passing the handle value directly makes the
+             * dereference read 8 bytes at address s_httpd -> garbage handle
+             * (0x5 here) -> "Load address misaligned" panic. Hence &s_httpd.
+             */
+            network_prov_scheme_softap_set_httpd_handle(&s_httpd);
+        }
+#endif
 
         /* Bring up the provisioning transport (BLE GATT or SoftAP HTTP,
          * selected by CONFIG_FEA_BLE_PROVISIONING).  The transport host stack
@@ -1499,6 +1590,7 @@ esp_err_t flasher_net_init(void)
      * deferred design. */
     start_flasher_httpd();
 
+#if defined(CONFIG_FEA_TRANSPORT_ETH)
     /* 3. Ethernet driver. */
     ESP_LOGI(TAG, "diag: eth_init entry");
     esp_eth_handle_t eth_handle = NULL;
@@ -1521,6 +1613,12 @@ esp_err_t flasher_net_init(void)
 
     /* 5. Start DHCP + link. */
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
+#else
+    /* Korvo has no Ethernet (CONFIG_FEA_TRANSPORT_ETH=n): the transport-
+     * selection task goes straight to the Wi-Fi / provisioning path, so there
+     * is nothing to bring up here. */
+    ESP_LOGI(TAG, "Ethernet disabled (CONFIG_FEA_TRANSPORT_ETH=n); skipping EMAC");
+#endif
 
     /* 6. Wi-Fi fallback transport + provisioning manager.  The HTTP relay
      * server was already started once, at boot, in step 2b (esp_http_server
