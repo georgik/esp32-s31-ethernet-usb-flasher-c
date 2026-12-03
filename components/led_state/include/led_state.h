@@ -24,7 +24,12 @@ extern "C" {
  *  - LED_STATE_FLASH       cycling green - writing firmware to the C3
  *  - LED_STATE_REBOOT      quick white flash - target (C3) reboot requested
  *  - LED_STATE_IDLE        solid green   - flashed, idle, waiting for another job
+ *  - LED_STATE_ERROR       pulsing red   - a flash job failed (target/link error)
  *  - LED_STATE_PANIC       solid red     - panic / crash
+ *  - LED_STATE_PROVISION   alternating   - no Ethernet + not provisioned; the operator
+ *                                          should supply Wi-Fi credentials via the
+ *                                          ESP SoftAP Prov app (red <=> blue)
+ *                                          alternating red/blue
  */
 typedef enum {
     LED_STATE_BOOT,
@@ -33,7 +38,9 @@ typedef enum {
     LED_STATE_FLASH,
     LED_STATE_REBOOT,
     LED_STATE_IDLE,
+    LED_STATE_ERROR,
     LED_STATE_PANIC,
+    LED_STATE_PROVISION,
 } led_state_t;
 
 /**

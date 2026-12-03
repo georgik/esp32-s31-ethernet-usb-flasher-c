@@ -13,3 +13,7 @@ core.*
 *.swp
 *.tmp
 .DS_Store
+
+managed_components/
+dependencies.lock
+

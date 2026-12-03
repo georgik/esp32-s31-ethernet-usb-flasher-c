@@ -29,25 +29,78 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_eth.h"
+#include "esp_wifi.h"      /* Wi-Fi STA / SoftAP provisioning transport */
 #include "esp_http_server.h"
 #include "esp_psram.h"      /* PSRAM staging for uploaded firmware */
 #include "esp_heap_caps.h"  /* heap_caps_get_free_heap_size: free PSRAM specifically */
 #include "esp_rom_sys.h"   /* esp_rom_printf: raw UART, bypasses esp_log_set_vprintf */
+#include "nvs_flash.h"     /* NVS: stores Wi-Fi credentials used by network_provisioning */
 #include "flasher_net.h"   /* public cluster-API declarations */
+#include "led_state.h"     /* led_state_set() + LED_STATE_* (transport feedback) */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include "freertos/event_groups.h"
+#include "network_provisioning/manager.h"   /* network_prov_mgr_* */
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
+#include "network_provisioning/scheme_ble.h"   /* network_prov_scheme_ble */
+#include "protocomm_ble.h"   /* PROTOCOMM_TRANSPORT_BLE_EVENT / SECURITY_SESSION_EVENT */
+#else
+#include "network_provisioning/scheme_softap.h"   /* network_prov_scheme_softap */
+#endif
 
 static const char *TAG = "flasher_net";
 
-/* Optional application hook fired once the Ethernet DHCP lease is obtained
- * (see the IP_EVENT_ETH_GOT_IP handler).  Used, for example, to flip the
- * onboard status LED to "operational". */
+/* Optional application hook fired once a transport has an IP (see the transport-
+ * selection task below).  Used, for example, to flip the onboard status LED to
+ * "operational". */
 static void (*s_ip_hook)(void) = NULL;
+
+/*
+ * True while the provisioning manager is driving the Wi-Fi STA.  While it is
+ * active the manager owns the STA lifecycle (it starts the STA once the
+ * credentials arrive over the provisioning transport, then scans/connects), so
+ * the WIFI_EVENT handler must NOT call esp_wifi_connect() itself — doing so
+ * against a STA with no SSID configured returns ESP_ERR_WIFI_SSID and, guarded
+ * by ESP_ERROR_CHECK, aborts the whole board.  Cleared again once provisioning
+ * stops (NETWORK_PROV_END) so a later drop re-triggers a normal reconnect.
+ */
+static bool s_prov_running = false;
+
+/*
+ * Transport-selection state.  The board prefers Ethernet (the cable is plug-and-
+ * play and matches the espbrew cluster design) but, when no link is present,
+ * falls back to Wi-Fi: join stored creds if already provisioned, otherwise enter
+ * SoftAP provisioning mode.  Each transport raises its own bit in this event
+ * group once it has an IP; the transport-selection task (see below) waits on
+ * them.  The first transport to come up wins and is sticky (no hot-swapping),
+ * which keeps a single active IP and avoids netif churn.
+ */
+#define TRANSPORT_ETH_CONNECTED  BIT0   /* IP_EVENT_ETH_GOT_IP                     */
+#define TRANSPORT_STA_CONNECTED  BIT1   /* IP_EVENT_STA_GOT_IP / prov success      */
+
+/* How long (ms) the bootstrap waits for an Ethernet link before falling back to
+ * Wi-Fi.  ~8 s: long enough to catch a link that comes up on power-up, short
+ * enough that a cable-less board reaches provisioning mode quickly. */
+#define ETH_LINK_TIMEOUT_MS  (8000)
+
+static EventGroupHandle_t s_transport_group;
+
+/* The running flasher HTTP server.  Remembered so the feature-gated
+ * camera_server component can register its /api/v1/cameras* handlers on the
+ * same esp_http_server instance. */
+static httpd_handle_t s_httpd = NULL;
 
 /* ─── S31 coreboard RGMII / MDIO pinmap ──────────────────────────────────── */
 /* Source of truth: esp32-s31-coreboard/src/ethernet.rs (rgmii_pins!). */
+/*
+ * Core-board ONLY.  The ESP32-S31 Korvo-1 has no Ethernet, so when
+ * CONFIG_FEA_TRANSPORT_ETH is off these defines are unused and the whole EMAC
+ * path (eth_init, the netif glue, esp_eth_start, the transport-selection ETH
+ * wait) is compiled out — see flasher_net_init() and transport_selection_task().
+ */
+#if defined(CONFIG_FEA_TRANSPORT_ETH)
 #define ETH_RX_CLK_GPIO   14   /* RX_CLK  */
 #define ETH_TX_CLK_GPIO   13   /* TX_CLK  */
 #define ETH_RX_CTL_GPIO   15   /* RX_CTL  */
@@ -63,6 +116,7 @@ static void (*s_ip_hook)(void) = NULL;
 #define ETH_MDC_GPIO       5   /* MDC     */
 #define ETH_MDIO_GPIO      6   /* MDIO    */
 #define ETH_PHY_RST_GPIO   7   /* PHY reset, active low */
+#endif /* CONFIG_FEA_TRANSPORT_ETH */
 
 /* Ring-buffer capacity for the two relayed log streams. */
 #define LOG_RING_SIZE   (64 * 1024)
@@ -76,6 +130,7 @@ static esp_err_t httpd_handler_devices(httpd_req_t *r);
 static esp_err_t httpd_handler_upload(httpd_req_t *r);
 static esp_err_t httpd_handler_submit(httpd_req_t *r);
 static esp_err_t httpd_handler_progress(httpd_req_t *r);
+static esp_err_t progress_post_handshake_cb(httpd_req_t *r);
 static bool progress_uri_match(const char *reference_uri, const char *uri, size_t len);
 
 /* ─── S31 log ring buffer (served by /logs) ─────────────────────────────── */
@@ -186,6 +241,7 @@ static int log_vprintf(const char *fmt, va_list args)
 }
 
 /* ─── Ethernet ───────────────────────────────────────────────────────────── */
+#if defined(CONFIG_FEA_TRANSPORT_ETH)
 static esp_err_t eth_init(esp_eth_handle_t *eth_handle_out)
 {
     ESP_LOGI(TAG, "diag: eth_init entry (RGMII)");
@@ -267,9 +323,99 @@ static void eth_event_handler(void *arg, esp_event_base_t event_base,
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_ETH_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "Ethernet got IP  IPSTR", IP2STR(&ev->ip_info.ip));
-        /* Flag to any observer (e.g. the status LED) that the board is up. */
-        if (s_ip_hook != NULL) {
-            s_ip_hook();
+        /* Tell the transport-selection task the Ethernet transport is up. */
+        xEventGroupSetBits(s_transport_group, TRANSPORT_ETH_CONNECTED);
+    }
+}
+#endif /* CONFIG_FEA_TRANSPORT_ETH */
+
+/*
+ * Wi-Fi / provisioning event handler.  Covers three bases:
+ *   - WIFI_EVENT for the already-provisioned path (connect the stored AP).
+ *   - IP_EVENT_STA_GOT_IP for the same path (raise the STA transport bit).
+ *   - NETWORK_PROV_EVENT for the provisioning path (log + drive the LED via the
+ *     transport-selection task, retry on credential failure).
+ *
+ * The provisioning manager runs its own STA under the hood once the
+ * credentials arrive (over whichever transport is selected via
+ * CONFIG_FEA_BLE_PROVISIONING), so during provisioning we do NOT call
+ * esp_wifi_connect() ourselves — the manager drives the connect and
+ * IP_EVENT_STA_GOT_IP still fires on success.
+ */
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data)
+{
+    (void)arg;
+    if (event_base == WIFI_EVENT) {
+        if (event_id == WIFI_EVENT_STA_START) {
+            /* Only the already-provisioned (pure STA) path connects here.  In
+             * provisioning mode the manager owns the STA, so we must not call
+             * esp_wifi_connect() — with no SSID set it returns
+             * ESP_ERR_WIFI_SSID, which ESP_ERROR_CHECK turns into an abort. */
+            if (!s_prov_running) {
+                /* esp_wifi_connect() may race with esp_wifi_start()'s own
+                 * auto-connect (stored creds): the STA is already connecting,
+                 * so the call returns ESP_ERR_WIFI_CONN.  That is not an error
+                 * — treat it as "already on it" and only abort on a genuinely
+                 * unexpected failure. */
+                esp_err_t ret = esp_wifi_connect();
+                if (ret != ESP_OK && ret != ESP_ERR_WIFI_CONN) {
+                    ESP_ERROR_CHECK(ret);
+                }
+            }
+        } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            /* (Re)connect on drop / after the manager hands off after prov.
+             * Skip while provisioning: the manager drives reconnect. */
+            if (!s_prov_running) {
+                esp_err_t ret = esp_wifi_connect();
+                if (ret != ESP_OK && ret != ESP_ERR_WIFI_CONN) {
+                    ESP_ERROR_CHECK(ret);
+                }
+            }
+        }
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "WiFi STA got IP  IPSTR", IP2STR(&ev->ip_info.ip));
+        xEventGroupSetBits(s_transport_group, TRANSPORT_STA_CONNECTED);
+    } else if (event_base == NETWORK_PROV_EVENT) {
+        switch (event_id) {
+        case NETWORK_PROV_START:
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
+            ESP_LOGI(TAG, "BLE provisioning started");
+#else
+            ESP_LOGI(TAG, "SoftAP provisioning started");
+#endif
+            break;
+        case NETWORK_PROV_WIFI_CRED_RECV: {
+            const wifi_sta_config_t *cfg = event_data;
+            ESP_LOGI(TAG, "Received Wi-Fi credentials"
+                     "\n\tSSID     : %.*s\n\tPassword : %.*s",
+                     (int)sizeof(cfg->ssid), (const char *)cfg->ssid,
+                     (int)sizeof(cfg->password), (const char *)cfg->password);
+            break;
+        }
+        case NETWORK_PROV_WIFI_CRED_SUCCESS:
+            ESP_LOGI(TAG, "Wi-Fi provisioning successful");
+            break;
+        case NETWORK_PROV_WIFI_CRED_FAIL: {
+            network_prov_wifi_sta_fail_reason_t *reason = event_data;
+            const char *why = (*reason == NETWORK_PROV_WIFI_STA_AUTH_ERROR)
+                              ? "AP authentication failed"
+                              : "AP not found";
+            ESP_LOGE(TAG, "Provisioned AP connection failed (%s); retrying", why);
+            /* Restart the provisioning state machine (keeps the LED on the
+             * red/blue provisioning blink the task already set). */
+            network_prov_mgr_reset_wifi_sm_state_on_failure();
+            break;
+        }
+        case NETWORK_PROV_END:
+            /* Provisioning has stopped (success or the manager was stopped):
+             * hand the STA back to the normal reconnect path. */
+            s_prov_running = false;
+            ESP_LOGI(TAG, "Provisioning stopped");
+            break;
+        default:
+            break;
         }
     }
 }
@@ -408,16 +554,38 @@ static esp_err_t httpd_handler_index(httpd_req_t *r)
     return ESP_OK;
 }
 
-static httpd_handle_t start_httpd(void)
+/*
+ * Start the flasher's esp_http_server.  Called ONCE, at board init, in
+ * flasher_net_init() (see the call site there) — NOT deferred to
+ * transport_selection_task().  esp_http_server binds to INADDR_ANY (all
+ * interfaces) at install time, so it serves the espbrew REST API regardless of
+ * which transport later wins.  (Deferring the start until a transport had an IP
+ * crashed: httpd_server_init: error in listen, errno 112 = EHOSTDOWN, because
+ * listen() on a freshly-joined Wi-Fi STA netif fails.  See the wiki.)
+ */
+static httpd_handle_t start_flasher_httpd(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true; /* keep serving long-running /logs fetches */
+    /*
+     * Default max_uri_handlers is only 8.  The flasher relay registers 7 of its
+     * own handlers here, the camera_server adds /api/v1/cameras* on Korvo, and
+     * the network_provisioning SoftAP scheme registers ~5 endpoints
+     * (/session, /prov/scan, /prov/config, /prov/ctrl, version) onto the SAME
+     * shared server (see the &s_httpd glue in transport_selection_task). 8 is
+     * far too few -> ESP_ERR_HTTPD_HANDLERS_FULL -> prov aborts.  Bump it with
+     * headroom so all three coexist on one port-80 listener.
+     */
+    config.max_uri_handlers = 24;
     /* Enable custom URI matching so the /api/v1/flash/{job_id}/progress
      * endpoint (opaque job id) can be matched alongside the exact handlers. */
     config.uri_match_fn = progress_uri_match;
 
     httpd_handle_t server = NULL;
     ESP_ERROR_CHECK(httpd_start(&server, &config));
+    /* Remember the handle so the feature-gated camera_server component can
+     * register its /api/v1/cameras* handlers on the same server. */
+    s_httpd = server;
 
     static const httpd_uri_t logs = {
         .uri = "/logs", .method = HTTP_GET, .handler = httpd_handler_logs,
@@ -440,6 +608,7 @@ static httpd_handle_t start_httpd(void)
     static const httpd_uri_t progress = {
         .uri = "/api/v1/flash/*/progress", .method = HTTP_GET,
         .handler = httpd_handler_progress, .is_websocket = true,
+        .ws_post_handshake_cb = progress_post_handshake_cb,   /* stream w/o a client frame */
     };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &index));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &logs));
@@ -451,6 +620,29 @@ static httpd_handle_t start_httpd(void)
 
     ESP_LOGI(TAG, "HTTP server up on port %d", config.server_port);
     return server;
+}
+
+/*
+ * Register an extra URI handler on the running flasher HTTP server.
+ *
+ * Used by the feature-gated camera_server component to add its
+ * /api/v1/cameras and /api/v1/cameras/capture endpoints to the SAME
+ * esp_http_server instance that serves the flasher relay, so a single server
+ * (bound to INADDR_ANY) serves every board regardless of transport.  Safe to
+ * call once, after flasher_net_init() has started the server.  No-op (with a
+ * warning) if called before the server exists.
+ */
+void flasher_net_register_uri_handler(const httpd_uri_t *uri)
+{
+    if (uri == NULL) {
+        return;
+    }
+    if (s_httpd == NULL) {
+        ESP_LOGE(TAG, "register_uri_handler: httpd not started yet");
+        return;
+    }
+    ESP_ERROR_CHECK(httpd_register_uri_handler(s_httpd, uri));
+    ESP_LOGI(TAG, "registered extra handler %s", uri->uri);
 }
 
 /* ─── espbrew cluster API: helpers ──────────────────────────────────────── */
@@ -593,31 +785,73 @@ static bool json_get_bool(const char *body, const char *key, bool def)
     return (strncmp(p, "true", 4) == 0);
 }
 
-/* Send one WebSocket text frame.  The esp_http_server has already performed the
- * RFC-6455 handshake (is_websocket == true) before calling this handler. */
-static esp_err_t ws_send_text(httpd_req_t *r, const char *json)
-{
+/*
+ * fd-based WS send helpers.  The progress-stream task runs OUTSIDE the httpd
+ * task, so it has no httpd_req_t — only the socket fd.  esp_http_server has
+ * already performed the RFC-6455 handshake (is_websocket == true) by the time
+ * we get here.  Transfers are queued into the httpd task via httpd_queue_work()
+ * (see ws_async_send_fn) because esp_http_server only allows transmitting on a
+ * WS socket from its own task context.
+ */
+/*
+ * Async WS-transfer work item.  esp_http_server only permits transmitting on a
+ * WS socket from inside its own task, so a payload handed to it must outlive the
+ * httpd_queue_work() call — we keep it inside this struct and free it once the
+ * transfer has actually run.
+ */
+typedef struct {
+    httpd_handle_t hd;
+    int            fd;
     httpd_ws_frame_t pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    pkt.final = true;
-    pkt.type  = HTTPD_WS_TYPE_TEXT;
-    pkt.len   = strlen(json);
-    pkt.payload = malloc(pkt.len ? pkt.len : 1);
-    if (pkt.payload == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
-    memcpy(pkt.payload, json, pkt.len);
-    esp_err_t ret = httpd_ws_send_frame(r, &pkt);
-    free(pkt.payload);
-    return ret;
+} ws_async_send_arg_t;
+
+/* Runs inside the httpd task (queued via httpd_queue_work).  This is the
+ * supported way to transmit on a WS socket from outside that task — the
+ * alternative (calling httpd_ws_send_frame_async directly from another task)
+ * races on session state. */
+static void ws_async_send_fn(void *arg)
+{
+    ws_async_send_arg_t *a = arg;
+    (void)httpd_ws_send_frame_async(a->hd, a->fd, &a->pkt);
+    free(a->pkt.payload);
+    free(a);
 }
 
-static void ws_close_frame(httpd_req_t *r)
+/* Send a WS TEXT frame over an explicit (handle, fd), from outside the httpd
+ * task.  Queued into the httpd task so the transfer runs in its own context. */
+static esp_err_t ws_send_text_fd(httpd_handle_t hd, int fd, const char *json)
 {
-    httpd_ws_frame_t pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    pkt.type = HTTPD_WS_TYPE_CLOSE;
-    (void)httpd_ws_send_frame(r, &pkt);
+    ws_async_send_arg_t *a = malloc(sizeof(*a));
+    if (a == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    a->hd  = hd;
+    a->fd  = fd;
+    memset(&a->pkt, 0, sizeof(a->pkt));
+    a->pkt.final = true;
+    a->pkt.type  = HTTPD_WS_TYPE_TEXT;
+    a->pkt.len   = strlen(json);
+    a->pkt.payload = malloc(a->pkt.len ? a->pkt.len : 1);
+    if (a->pkt.payload == NULL) {
+        free(a);
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(a->pkt.payload, json, a->pkt.len);
+    return httpd_queue_work(hd, ws_async_send_fn, a);
+}
+
+/* Send a WebSocket CLOSE frame over an explicit (handle, fd). */
+static void ws_close_frame_fd(httpd_handle_t hd, int fd)
+{
+    ws_async_send_arg_t *a = malloc(sizeof(*a));
+    if (a == NULL) {
+        return;
+    }
+    a->hd  = hd;
+    a->fd  = fd;
+    memset(&a->pkt, 0, sizeof(a->pkt));
+    a->pkt.type = HTTPD_WS_TYPE_CLOSE;
+    (void)httpd_queue_work(hd, ws_async_send_fn, a);
 }
 
 /* ─── espbrew cluster API: HTTP handlers ────────────────────────────────── */
@@ -820,42 +1054,62 @@ static esp_err_t httpd_handler_submit(httpd_req_t *r)
     return httpd_resp_send_500(r);
 }
 
-/* GET /api/v1/flash/{job_id}/progress — WebSocket progress stream.  The
- * esp_http_server performs the RFC-6455 handshake before calling this handler;
- * we then relay the flash state until it reaches a terminal value. */
+/*
+ * GET /api/v1/flash/{job_id}/progress — WebSocket progress stream.
+ *
+ * The handler below is intentionally a no-op.  esp_http_server only invokes a
+ * WS handler when the client *sends a frame*, but the espbrew client sends
+ * none (it only reads), so this handler never runs — `init` was never sent and
+ * the client blocked on its first ReadJSON.  Streaming is instead driven from
+ * progress_post_handshake_cb() (spawned during the handshake), so keeping the
+ * handler busy would double-stream if a frame ever arrived. */
 static esp_err_t httpd_handler_progress(httpd_req_t *r)
 {
-    /* Pull {job_id} out of the request URI for echoing back in messages. */
-    char job_id[JOB_ID_LEN];
-    job_id[0] = 0;
-    const char *p = strstr(r->uri, "/api/v1/flash/");
-    if (p != NULL) {
-        p += strlen("/api/v1/flash/");
-        size_t i = 0;
-        while (p[i] && p[i] != '/' && i + 1 < sizeof(job_id)) {
-            job_id[i] = p[i];
-            i++;
-        }
-        job_id[i] = 0;
-    }
+    (void)r;
+    return ESP_OK;
+}
 
+/* Arg block handed to the progress-stream task: the httpd handle + socket fd of
+ * the connected client, plus the echoed job id. */
+typedef struct {
+    httpd_handle_t hd;
+    int            fd;
+    char           job_id[JOB_ID_LEN];
+} progress_stream_arg_t;
+
+/*
+ * Stream flash progress to the espbrew client until the flash reaches a terminal
+ * state (or the ~2-min safety cap).  Driven purely by s_flash_status, so it
+ * needs NO client frame to run.  This mirrors the Go leader's goroutine handler
+ * (it writes `init` immediately, then streams) — which is why the client,
+ * expecting a server-initiated stream, finally receives frames and a clean
+ * close.  Runs OUTSIDE the httpd task, so it uses the fd-based ws_*_fd() sends.
+ */
+static void progress_stream_task(void *arg)
+{
+    progress_stream_arg_t *a = arg;
     char msg[192];
-    int n = snprintf(msg, sizeof(msg),
-                     "{\"type\":\"init\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"connecting\"}",
-                     job_id);
-    if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
-        return ESP_OK;   /* client disconnected before we started */
-    }
-
+    char err[128];
+    flash_status_t st;
+    uint32_t prog = 0;
     const uint32_t MAX_TICKS = 800;   /* ~2 min safety cap at 250 ms/poll */
     uint32_t ticks = 0;
+    int closed = 0;
+    int n;
+
+    /* Announce the job, then stream progress until a terminal state. */
+    n = snprintf(msg, sizeof(msg),
+                 "{\"type\":\"init\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"connecting\"}",
+                 a->job_id);
+    if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) {
+        free(a);
+        vTaskDelete(NULL);
+    }
+
     while (ticks < MAX_TICKS) {
         vTaskDelay(pdMS_TO_TICKS(250));
         ++ticks;
 
-        flash_status_t st;
-        uint32_t prog;
-        char err[128];
         if (xSemaphoreTake(s_flash_mutex, portMAX_DELAY) == pdTRUE) {
             st = s_flash_status;
             prog = s_flash_progress;
@@ -866,42 +1120,92 @@ static esp_err_t httpd_handler_progress(httpd_req_t *r)
         }
 
         if (st == FS_COMPLETED) {
-            ESP_LOGI(TAG, "progress: job %s done -> sending complete + close to client", job_id);
+            ESP_LOGI(TAG, "progress: job %s done -> sending complete + close to client", a->job_id);
             n = snprintf(msg, sizeof(msg),
                          "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":100,\"status\":\"completed\"}",
-                         job_id);
-            if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
-                return ESP_OK;   /* client disconnected */
+                         a->job_id);
+            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) {
+                ESP_LOGV(TAG, "progress: failed to send complete message");
             }
-            ws_close_frame(r);
-            return ESP_OK;
+            ws_close_frame_fd(a->hd, a->fd);
+            /* Tear the session down from the httpd task's context so it never
+             * blocks reading another frame once we've signalled completion.
+             * Without this the client's raw TCP close (gorilla's Conn.Close()
+             * sends no WS CLOSE frame) is read as a failed frame header and
+             * logs "Failed to read header byte (socket FD invalid)". */
+            (void)httpd_sess_trigger_close(a->hd, a->fd);
+            closed = 1;
+            break;
         }
         if (st == FS_FAILED) {
             n = snprintf(msg, sizeof(msg),
                          "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"%s\"}",
-                         job_id, err);
-            if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
-                return ESP_OK;   /* client disconnected */
+                         a->job_id, err);
+            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) {
+                ESP_LOGV(TAG, "progress: failed to send failed message");
             }
-            ws_close_frame(r);
-            return ESP_OK;
+            ws_close_frame_fd(a->hd, a->fd);
+            (void)httpd_sess_trigger_close(a->hd, a->fd);
+            closed = 1;
+            break;
         }
 
         /* IDLE / CONNECTING / RUNNING: keep streaming progress. */
         const char *status_str = (st == FS_RUNNING) ? "running" : "connecting";
         n = snprintf(msg, sizeof(msg),
                      "{\"type\":\"progress\",\"job_id\":\"%s\",\"progress\":%u,\"status\":\"%s\"}",
-                     job_id, (unsigned)prog, status_str);
-        if (n > 0 && ws_send_text(r, msg) != ESP_OK) {
-            return ESP_OK;   /* client disconnected */
-        }
+                     a->job_id, (unsigned)prog, status_str);
+        if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) { break; }
     }
 
-    n = snprintf(msg, sizeof(msg),
-                 "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"timed out\"}",
-                 job_id);
-    if (n > 0) ws_send_text(r, msg);
-    ws_close_frame(r);
+    if (!closed) {   /* safety cap reached with no terminal state */
+        n = snprintf(msg, sizeof(msg),
+                     "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"timed out\"}",
+                     a->job_id);
+        if (n > 0) ws_send_text_fd(a->hd, a->fd, msg);
+        ws_close_frame_fd(a->hd, a->fd);
+        (void)httpd_sess_trigger_close(a->hd, a->fd);
+    }
+
+    free(a);
+    vTaskDelete(NULL);
+}
+
+/*
+ * Post-handshake hook.  esp_http_server invokes the registered WS *handler* only
+ * when the client sends a frame (which the espbrew client never does), so here,
+ * during the handshake, we capture the socket and spawn progress_stream_task(),
+ * which drives progress purely from flash state.  Returns ESP_OK so the
+ * handshake proceeds normally.
+ */
+static esp_err_t progress_post_handshake_cb(httpd_req_t *req)
+{
+    /* Pull {job_id} out of the request URI for echoing back in messages. */
+    char job_id[JOB_ID_LEN];
+    job_id[0] = 0;
+    const char *p = strstr(req->uri, "/api/v1/flash/");
+    if (p != NULL) {
+        p += strlen("/api/v1/flash/");
+        size_t i = 0;
+        while (p[i] && p[i] != '/' && i + 1 < sizeof(job_id)) {
+            job_id[i] = p[i];
+            i++;
+        }
+        job_id[i] = 0;
+    }
+
+    progress_stream_arg_t *arg = malloc(sizeof(*arg));
+    if (arg == NULL) {
+        return ESP_OK;   /* no memory to stream; connection is still valid */
+    }
+    arg->hd = req->handle;
+    arg->fd = httpd_req_to_sockfd(req);
+    snprintf(arg->job_id, sizeof(arg->job_id), "%s", job_id);
+
+    if (xTaskCreate(progress_stream_task, "prog_stream", 4096, arg,
+                    1, NULL) != pdTRUE) {
+        free(arg);
+    }
     return ESP_OK;
 }
 
@@ -920,14 +1224,35 @@ void flasher_net_flash_set_state(uint32_t progress, const char *error)
         if (error != NULL && *error != 0) {
             snprintf(s_flash_error, sizeof(s_flash_error), "%s", error);
             s_flash_status = FS_FAILED;
+        } else if (progress > 0) {
+            /* Mid-flash progress: the job is running.  Completion is signalled
+             * EXPLICITLY via flasher_net_flash_complete() once the write loop,
+             * flash_finish and the port teardown are all done, so a phase that
+             * legitimately reaches 100% (notably the ERASE step) is never
+             * mistaken for job completion and never closes the connection early. */
+            s_flash_status = FS_RUNNING;
         } else {
             s_flash_status = FS_CONNECTING;
-            if (progress >= 100) {
-                s_flash_status = FS_COMPLETED;
-            } else if (progress > 0) {
-                s_flash_status = FS_RUNNING;
-            }
         }
+        xSemaphoreGive(s_flash_mutex);
+    }
+}
+
+/*
+ * Signal that the flash job has FULLY completed: the write loop finished,
+ * flash_finish returned, and the port has been torn down.  The progress
+ * WebSocket relays this as the terminal `complete` message and closes the
+ * connection.  Kept separate from flasher_net_flash_set_state() so that any
+ * 100% progress reported mid-flash (the erase step reaches 100% before the
+ * write begins) cannot prematurely close the progress connection.
+ */
+void flasher_net_flash_complete(void)
+{
+    if (s_flash_mutex == NULL) {
+        return;
+    }
+    if (xSemaphoreTake(s_flash_mutex, portMAX_DELAY) == pdTRUE) {
+        s_flash_status = FS_COMPLETED;
         xSemaphoreGive(s_flash_mutex);
     }
 }
@@ -1008,6 +1333,213 @@ void flasher_net_register_ip_hook(void (*hook)(void))
     s_ip_hook = hook;
 }
 
+/*
+ * Build the provisioning service name.  For both transports this is what the
+ * phone app discovers: the BLE device name advertised during provisioning, and
+ * the SoftAP access-point SSID.  It starts with the "PROV_" prefix the ESP
+ * provisioning app expects when scanning for the board, then the last three MAC
+ * bytes so several boards on a bench each get a distinct name, e.g.
+ * "PROV_1A2B3C".
+ */
+static void get_prov_service_name(char *name, size_t max)
+{
+    uint8_t mac[6] = {0};
+    if (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK) {
+        snprintf(name, max, "PROV_%02X%02X%02X", mac[3], mac[4], mac[5]);
+    } else {
+        snprintf(name, max, "PROV-prov");
+    }
+}
+
+/*
+ * Bring up the Wi-Fi stack used by the fallback transport: the STA netif (to
+ * join the provisioned AP) and, for the SoftAP transport, the AP netif (which
+ * owns the SoftAP DHCP server that hands the provisioning phone its address —
+ * see the note below).  We do NOT call esp_wifi_start() here; the
+ * transport-selection task starts Wi-Fi once it has decided which path to take.
+ *
+ * The AP netif is created unconditionally because it is harmless for the BLE
+ * path (which ignores it) and dormant in pure STA mode, but it is REQUIRED for
+ * SoftAP: the network_provisioning SoftAP scheme only calls
+ * esp_wifi_set_mode(WIFI_MODE_APSTA) + esp_wifi_set_config(WIFI_IF_AP); it never
+ * starts the DHCP server, which the esp-netif layer starts only for a netif
+ * carrying the ESP_NETIF_DHCP_SERVER flag (set by esp_netif_create_default_wifi_ap).
+ * Omitting the AP netif made phones associate but get no lease (fixed 2026-12-02).
+ */
+static void flasher_net_wifi_init(void)
+{
+    /* STA netif: join a stored AP when already provisioned. */
+    esp_netif_create_default_wifi_sta();
+
+    /*
+     * AP netif: REQUIRED for SoftAP provisioning.  The network_provisioning
+     * SoftAP scheme brings up the access point, but the SoftAP DHCP server
+     * that hands the phone an address is bound to the AP netif.  Without it
+     * the AP comes up (phones can associate) yet hands out no lease, so the
+     * provisioning app never gets an address and gives up.  Harmless for the
+     * BLE path, and dormant while the device is in pure STA mode.
+     */
+    esp_netif_create_default_wifi_ap();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                               wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                               wifi_event_handler, NULL));
+    ESP_LOGI(TAG, "Wi-Fi stack initialised (STA)");
+}
+
+/*
+ * Called once a transport has an IP.  Moves the status LED to operational green
+ * and fires the application IP hook.  The flasher HTTP server is started once,
+ * at boot, in flasher_net_init() (see below) — NOT here — because esp_http_server
+ * binds to INADDR_ANY (all interfaces) and listening on a freshly-joined Wi-Fi
+ * netif fails with EHOSTDOWN.  The espbrew endpoints therefore come online
+ * regardless of which transport wins, before the transport is even selected.
+ */
+static void transport_up(void)
+{
+    ESP_LOGI(TAG, "transport up");
+    led_state_set(LED_STATE_OPERATIONAL);
+    if (s_ip_hook != NULL) {
+        s_ip_hook();
+    }
+}
+
+/*
+ * Transport-selection task.  The board's single entry to "get online":
+ *
+ *   1. Wait up to ETH_LINK_TIMEOUT_MS for an Ethernet link.  If it arrives, the
+ *      board behaves exactly as before (Ethernet -> DHCP -> HTTP -> flash).
+ *   2. Otherwise pick Wi-Fi:
+ *        - already provisioned (creds in NVS) -> join the stored AP, or
+ *        - not provisioned                     -> provisioning mode, with the
+ *              status LED alternating red/blue to tell the operator to
+ *              supply credentials via the phone app (phone stays on its own
+ *              Wi-Fi network while provisioning happens over the selected
+ *              transport: BLE or SoftAP).
+ *   3. On IP obtained from whichever path, bring the flasher HTTP server online
+ *      (transport_up) and fire the IP hook.
+ *
+ * The first transport to come up is sticky; we never hot-swap transports, which
+ * keeps a single active IP and avoids netif churn.
+ */
+static void transport_selection_task(void *arg)
+{
+    (void)arg;
+
+#if defined(CONFIG_FEA_TRANSPORT_ETH)
+    /* Prefer Ethernet: wait for its link within the timeout window. */
+    int bits = xEventGroupWaitBits(s_transport_group, TRANSPORT_ETH_CONNECTED,
+                                   pdTRUE, pdFALSE, pdMS_TO_TICKS(ETH_LINK_TIMEOUT_MS));
+    if (bits & TRANSPORT_ETH_CONNECTED) {
+        ESP_LOGI(TAG, "Ethernet link up; using Ethernet transport");
+        transport_up();
+        /* Bootstrap task: nothing else to do once a transport is up.  We must
+         * not return here (FreeRTOS aborts a task that does), so delete
+         * ourselves and free the stack. */
+        vTaskDelete(NULL);
+    }
+    ESP_LOGI(TAG, "No Ethernet link; falling back to Wi-Fi");
+#else
+    /* Korvo has no Ethernet (CONFIG_FEA_TRANSPORT_ETH=n): skip straight to the
+     * Wi-Fi / provisioning transport. */
+    (void)TRANSPORT_ETH_CONNECTED;
+    (void)ETH_LINK_TIMEOUT_MS;
+    (void)s_transport_group;
+    ESP_LOGI(TAG, "No Ethernet on this board; using Wi-Fi transport");
+#endif
+
+    /* Wi-Fi path: join stored creds if provisioned, else enter provisioning. */
+    bool provisioned = false;
+    esp_err_t ret = network_prov_mgr_is_wifi_provisioned(&provisioned);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "is_wifi_provisioned failed (%s); assuming unprovisioned",
+                 esp_err_to_name(ret));
+        provisioned = false;
+    }
+
+    if (provisioned) {
+        ESP_LOGI(TAG, "Wi-Fi already provisioned; joining stored AP");
+        /* The manager is not needed when already provisioned: release its
+         * resources and run pure STA. */
+        network_prov_mgr_deinit();
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+        ESP_ERROR_CHECK(esp_wifi_start());
+        /* NB: no esp_wifi_connect() here — the WIFI_EVENT_STA_START handler
+         * owns the connect, avoiding a double-connect ESP_ERR_WIFI_CONN abort. */
+    } else {
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
+        ESP_LOGI(TAG, "Not provisioned; entering BLE provisioning mode");
+#else
+        ESP_LOGI(TAG, "Not provisioned; entering SoftAP provisioning mode");
+#endif
+        /* Tell the operator the board can be provisioned: red <=> blue. */
+        led_state_set(LED_STATE_PROVISION);
+
+        char device_name[32];
+        get_prov_service_name(device_name, sizeof(device_name));
+
+        /* SECURITY_1: X25519 key exchange + AES-CTR + a proof-of-possession
+         * (the pop string below).  It stops neighbours from eavesdropping the
+         * password or injecting their own creds during provisioning. */
+        const char *pop = "s31";
+
+        /* Tell the WIFI_EVENT handler that the manager now owns the STA, so it
+         * stops calling esp_wifi_connect() (which would abort on ESP_ERR_WIFI_SSID). */
+        s_prov_running = true;
+
+        /* The main flasher HTTP relay already owns port 80 — it was started once
+         * at boot in start_flasher_httpd() and its handle is held in s_httpd —
+         * and esp_http_server cannot run two listeners on the same port.  On the
+         * Ethernet coreboard this provisioning path is normally never reached,
+         * but the ethernet-less Korvo-1 board enters SoftAP provisioning on every
+         * boot, so the network_provisioning SoftAP scheme would try to open a
+         * SECOND port-80 listener and fail (that ESP_FAIL was aborting here).
+         * Hand it the existing flasher httpd handle so its provisioning endpoints
+         * (/session, /prov/…) register on the SAME server instead — no second
+         * listener, no port clash.  The BLE scheme ignores this (it uses GATT,
+         * not HTTP).  This API must be called before
+         * network_prov_mgr_start_provisioning(). */
+#if !defined(CONFIG_FEA_BLE_PROVISIONING)
+        if (s_httpd != NULL) {
+            /*
+             * The network_provisioning SoftAP scheme registers its /session,
+             * /prov/... endpoints via protocomm_httpd. protocomm_httpd_start()
+             * runs in the ext_handle_provided path here, which sets
+             *     pc->priv = config->data.handle;
+             * but protocomm_httpd_add_endpoint() DEREFERENCES pc->priv:
+             *     httpd_handle_t *server = (httpd_handle_t *) pc_httpd->priv;
+             *     httpd_register_uri_handler(*server, ...);
+             * so pc->priv MUST be a pointer-to-slot whose contents are the
+             * actual handle. Passing the handle value directly makes the
+             * dereference read 8 bytes at address s_httpd -> garbage handle
+             * (0x5 here) -> "Load address misaligned" panic. Hence &s_httpd.
+             */
+            network_prov_scheme_softap_set_httpd_handle(&s_httpd);
+        }
+#endif
+
+        /* Bring up the provisioning transport (BLE GATT or SoftAP HTTP,
+         * selected by CONFIG_FEA_BLE_PROVISIONING).  The transport host stack
+         * is brought up automatically by the manager once we get here, so no
+         * explicit esp_bt / esp_wifi start is required during provisioning. */
+        ESP_ERROR_CHECK(network_prov_mgr_start_provisioning(
+            NETWORK_PROV_SECURITY_1, (const void *)pop, device_name, NULL));
+    }
+
+    /* Block until the STA transport has an IP (either the joined AP or the
+     * freshly-provisioned one). */
+    xEventGroupWaitBits(s_transport_group, TRANSPORT_STA_CONNECTED,
+                        pdTRUE, pdFALSE, portMAX_DELAY);
+    transport_up();
+    /* Bootstrap task: delete ourselves once the transport is up (see the
+     * Ethernet branch above). */
+    vTaskDelete(NULL);
+}
+
 esp_err_t flasher_net_init(void)
 {
     /* Ring-buffer locks. */
@@ -1049,6 +1581,16 @@ esp_err_t flasher_net_init(void)
     ESP_LOGI(TAG, "diag: esp_event_loop_create_default");
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+    /* 2b. Flasher HTTP relay, started ONCE at boot.  esp_http_server binds to
+     * INADDR_ANY (every interface), so it serves the espbrew REST API (/logs,
+     * /c3logs, flash endpoints) regardless of which transport later wins.  It
+     * MUST be started here, before any netif comes up: listening on a
+     * freshly-joined Wi-Fi STA netif fails with EHOSTDOWN (see the transport_up
+     * comment).  This is the original always-on web server, kept over the
+     * deferred design. */
+    start_flasher_httpd();
+
+#if defined(CONFIG_FEA_TRANSPORT_ETH)
     /* 3. Ethernet driver. */
     ESP_LOGI(TAG, "diag: eth_init entry");
     esp_eth_handle_t eth_handle = NULL;
@@ -1071,14 +1613,77 @@ esp_err_t flasher_net_init(void)
 
     /* 5. Start DHCP + link. */
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
+#else
+    /* Korvo has no Ethernet (CONFIG_FEA_TRANSPORT_ETH=n): the transport-
+     * selection task goes straight to the Wi-Fi / provisioning path, so there
+     * is nothing to bring up here. */
+    ESP_LOGI(TAG, "Ethernet disabled (CONFIG_FEA_TRANSPORT_ETH=n); skipping EMAC");
+#endif
 
-    /* 6. HTTP relay server. */
-    httpd_handle_t httpd_server = start_httpd();
-    (void)httpd_server;
+    /* 6. Wi-Fi fallback transport + provisioning manager.  The HTTP relay
+     * server was already started once, at boot, in step 2b (esp_http_server
+     * binds INADDR_ANY, so it serves on whichever interface later comes up).
+     * The SoftAP scheme needs the AP netif created in
+     * flasher_net_wifi_init() (it owns the SoftAP DHCP server that gives the
+     * phone its address); the BLE scheme ignores it.  Either transport is
+     * transport-agnostic protocomm under the hood. */
+    s_transport_group = xEventGroupCreate();
+    if (s_transport_group == NULL) {
+        ESP_LOGE(TAG, "failed to create transport event group");
+        return ESP_FAIL;
+    }
+
+    flasher_net_wifi_init();
+
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
+    /* BLE provisioning scheme (transport-agnostic protocomm under the hood).
+     * The BLE host is initialised automatically by the manager (via
+     * protocomm_ble -> simple_ble) the first time provisioning starts.
+     *
+     * We let the scheme own the BLE lifecycle via
+     * NETWORK_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM (it releases classic BT
+     * at init and the whole BLE stack at deinit) and handle the
+     * NETWORK_PROV_EVENT events in wifi_event_handler().  The two protocomm
+     * BLE events are routed to the same handler so provisioning progress and
+     * security-session changes are logged. */
+    network_prov_mgr_config_t prov_config = {
+        .scheme = network_prov_scheme_ble,
+        .scheme_event_handler = NETWORK_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM,
+    };
+#else
+    /* SoftAP provisioning scheme (transport-agnostic protocomm under the hood).
+     * The manager brings up a SoftAP access point and starts an embedded HTTP
+     * server; no BT host is required.  This is the default transport. */
+    network_prov_mgr_config_t prov_config = {
+        .scheme = network_prov_scheme_softap,
+        .scheme_event_handler = NETWORK_PROV_EVENT_HANDLER_NONE,
+    };
+#endif
+    ESP_ERROR_CHECK(network_prov_mgr_init(prov_config));
+    ESP_ERROR_CHECK(esp_event_handler_register(NETWORK_PROV_EVENT, ESP_EVENT_ANY_ID,
+                                               wifi_event_handler, NULL));
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
+    ESP_ERROR_CHECK(esp_event_handler_register(PROTOCOMM_TRANSPORT_BLE_EVENT, ESP_EVENT_ANY_ID,
+                                               wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(PROTOCOMM_SECURITY_SESSION_EVENT, ESP_EVENT_ANY_ID,
+                                               wifi_event_handler, NULL));
+#endif
 
     /* 7. Relay the CDC-ACM inbound stream (C3 console) to /c3logs. */
     flasher_net_c3log_set_capture_hook(c3log_capture);
 
-    ESP_LOGI(TAG, "cluster-comms up (eth + /logs + /c3logs)");
+    /* 8. Transport-selection task: prefer Ethernet, else Wi-Fi (join or
+     * provision).  Created last so all the stacks above are ready. */
+    if (pdTRUE != xTaskCreate(transport_selection_task, "transport_sel", 6144,
+                              NULL, 8, NULL)) {
+        ESP_LOGE(TAG, "failed to create transport-selection task");
+        return ESP_FAIL;
+    }
+
+#if defined(CONFIG_FEA_BLE_PROVISIONING)
+    ESP_LOGI(TAG, "cluster-comms up (eth + wifi + BLE provisioning; HTTP up at boot)");
+#else
+    ESP_LOGI(TAG, "cluster-comms up (eth + wifi + SoftAP provisioning; HTTP up at boot)");
+#endif
     return ESP_OK;
 }

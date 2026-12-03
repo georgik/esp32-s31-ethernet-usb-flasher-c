@@ -69,9 +69,56 @@ uploaded C3 image is staged in PSRAM before flashing.
 ├── components/
 │   ├── esp-serial-flasher/     # vendored Espressif download-protocol library
 │   ├── flasher_net/            # Ethernet + HTTP/WS cluster API + flash job queue
+│   ├── camera_server/          # espbrew camera API (Korvo-1 DVP cam; FEA_CAMERA-gated)
 │   └── led_state/              # onboard WS2812 status-LED state machine (GPIO60)
 └── managed_components/         # idf-component-manager packages (usb_host_*, led_strip)
 ```
+
+## Vendored components
+
+Two third-party components are vendored under `components/` with **local patches that are not
+present upstream**. They are kept as upstream-plus-patch rather than replaced by their
+`managed_components`.
+
+### `components/usb_host_cdc_acm` — survive post-flash USB re-enumeration
+
+A copy of Espressif's [`usb_host_cdc_acm`](https://components.espressif.com/components/espressif/usb_host_cdc_acm)
+(same upstream `.component_hash` as the `managed_components` package). **One patch**, in
+`cdc_acm_host.c :: cdc_acm_host_close()` (the teardown path): `ESP_ERROR_CHECK` →
+`ESP_ERROR_CHECK_WITHOUT_ABORT`.
+
+**Why:** the flasher calls `cdc_acm_host_close()` during `esp_loader_deinit()`. By then a
+rebooting target (e.g. ESP32-S3-BOX-3) may have **silently re-enumerated** its USB (bus reset,
+same address, no DEV_GONE/NEW_DEV event), so the held handle no longer matches the CDC client's
+opened-dev map and `usb_host_interface_release()` / `cdc_acm_reset_transfer_endpoint()` return
+`ESP_ERR_INVALID_STATE`. Upstream `ESP_ERROR_CHECK` **aborts/panics the whole S31**;
+`ESP_ERROR_CHECK_WITHOUT_ABORT` only logs the benign error and continues. The normal C3 path is
+unaffected (that call still succeeds).
+
+**Upstream target:** the `usb_host_cdc_acm` component — make the close path tolerant of a stale
+handle (log-and-continue instead of abort), guarded so the normal path is unchanged.
+
+### `components/esp-serial-flasher` — host-side RTC watchdog handling for C3/S3
+
+A full clone of [`espressif/esp-serial-flasher`](https://github.com/espressif/esp-serial-flasher)
+(branch `master`).
+
+1. **Host-side RTC watchdog disable** — `esp32c3_disable_watchdogs()` / `esp32s3_disable_watchdogs()`
+   in `src/esp_loader.c`, hooked into both `esp_loader_connect()` and
+   `esp_loader_connect_with_stub_provider()` right after `loader_detect_chip()`.
+   **Why:** a previously flashed app can leave the RTC watchdog (RWDT) enabled; the ROM bootloader
+   does not service it during a long erase/flash, so it fires mid-write and drops the USB link.
+   esptool disables/autofeeds these watchdogs in `_post_connect()`; esp-serial-flasher does not.
+   We replicated esptool host-side. This is the primary reason the component is vendored.
+   **Upstream target:** `esp-serial-flasher` `src/esp_loader.c`.
+
+2. **SDIO stub-plugin support** — `cmake/gen_stub_sources.py` generates a `<chip>_sdio` stub
+   variant from the `esp-flasher-stub` JSON `plugins` block, so the SDIO protocol can declare and
+   upload its own plugin segments. **Note:** not exercised by the S31 flasher today (no SDIO in
+   this project) — kept as a vendored enhancement, lower priority for upstreaming.
+
+> The auto-generated `src/stubs/esp_stub_*.c` files are regenerated from `esp-flasher-stub` by
+> `gen_stub_sources.py` — do not hand-edit; bump the stub release and regenerate.
 
 ## Build & flash
 
@@ -89,7 +136,7 @@ Client for flashing over HTTP: [espbrew-go](https://github.com/georgik/espbrew-g
 The board discovers itself on the LAN. Point espbrew at it and flash:
 
 ```bash
-export ESPBPREW_CLUSTER=http://192.168.88.250   # the S31's DHCP address
+export ESPBREW_CLUSTER=<espbrew-host>   # the S31's address on the cluster
 espbrew flash
 ```
 
@@ -146,6 +193,7 @@ halved twice from the original ~20%):
 | Flash | rotating rainbow | writing firmware to the C3 |
 | Reboot | quick white flash | target (C3) has been reset into new firmware |
 | Idle | solid green | flash done, waiting for the next job |
+| Error | pulsing red | a flash job failed (target/link error) |
 | Panic | solid red | panic / crash (set from the CPU panic hook) |
 
 The LED is driven by its own low-priority task (`components/led_state`), so the

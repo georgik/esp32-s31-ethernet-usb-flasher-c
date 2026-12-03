@@ -30,6 +30,7 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_rom_sys.h"   /* esp_rom_printf: raw UART echo / heartbeat */
+#include "nvs_flash.h"     /* NVS: stores Wi-Fi credentials for network_provisioning */
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -44,13 +45,18 @@
 
 #include "led_state.h"   /* onboard WS2812 status LED (GPIO60) */
 
+#if CONFIG_FEA_CAMERA
+#include "camera_server.h" /* on-board DVP camera (Korvo only, feature-gated) */
+#endif
+
 static const char *TAG = "s31_flash";
 static const char *FW_TAG = "fw";
 
 /*
- * Fired by flasher_net once the Ethernet DHCP lease is obtained.  The board is
- * now reachable on the cluster, so the status LED goes from boot (blue) to
- * operational (green).
+ * Fired by flasher_net once a transport (Ethernet or Wi-Fi) has obtained an IP.
+ * The board is now reachable on the cluster, so the status LED goes from boot
+ * (blue) to operational (green).  Registered before flasher_net_init() so the
+ * transport-selection task can call it as soon as it comes online.
  */
 static void dhcp_ready(void)
 {
@@ -133,12 +139,24 @@ static const char *err_str(esp_loader_error_t e)
  * verified over a link that is now gone).
  */
 static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
-                                       uint32_t offset, bool erase)
+                                       uint32_t offset, bool erase,
+                                       const char *file_id)
 {
+    /* VID/PID are auto-detected on purpose: set both to USB_VID_PID_AUTO_DETECT
+     * so the port opens *any* attached board without a rebuild. The open path
+     * (esp32_usb_cdc_acm_port.c :: esp32_usb_port_init) then tries, in order and
+     * returning on first success: (1) Espressif USB-Serial-JTAG 0x303a:0x1001,
+     * (2) any CP210x (cp210x_vcp_open, PID 0 = any), (3) any CH340/CH341
+     * (ch34x_vcp_open, PID 0 = any). Because the match happens at runtime, adding
+     * a new board (e.g. a Waveshare that uses one of those bridges) needs NO
+     * firmware rebuild. _is_usb_serial_jtag is set correctly inside each open
+     * branch, so reset/bootloader behaviour stays right. For a bridge outside
+     * these three (FTDI, custom), implement runtime USB enumeration instead — see
+     * wiki/s31-usb-device-support.md. */
     esp32_usb_cdc_acm_port_t port = {
         .port.ops = &esp32_usb_cdc_acm_ops,
-        .device_vid = ESPRESSIF_VID,
-        .device_pid = ESP_SERIAL_JTAG_PID,
+        .device_vid = USB_VID_PID_AUTO_DETECT,   // any vendor — see note above
+        .device_pid = USB_VID_PID_AUTO_DETECT,   // any PID
         .connection_timeout_ms = 1000,
         .out_buffer_size = 4096,
     };
@@ -159,6 +177,20 @@ static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
     }
     ESP_LOGI(FW_TAG, "connected to C3 (usb serial jtag)");
 
+    /* Report, up front, exactly what we are about to write: which staged file
+     * and which flash sectors it spans.  Flash erase/write granularity is a
+     * 4 KiB sector, so we round the offset down to the owning sector and the
+     * end address up to the next sector boundary.  This makes it obvious from
+     * the serial log which received file lands where, and how many sectors are
+     * touched. */
+    const uint32_t flash_sector = 4096;
+    uint32_t sec_start = offset & ~(flash_sector - 1);
+    uint32_t sec_end   = (uint32_t)(((uint64_t)offset + size + flash_sector - 1) & ~(flash_sector - 1));
+    uint32_t sec_count = (sec_end - sec_start) / flash_sector;
+    ESP_LOGI(FW_TAG, "flash: file_id=%s size=%u B @0x%08x sectors [0x%08x, 0x%08x) = %u sectors",
+             file_id ? file_id : "-", (uint32_t)size, offset,
+             sec_start, sec_end, sec_count);
+
     if (erase) {
         /* Erase the region we are about to write, in 64 KiB steps, reporting
          * progress after each step so the operator (UART + espbrew) sees the
@@ -171,7 +203,8 @@ static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
         uint32_t rend   = (uint32_t)(((uint64_t)offset + size + sf_sector - 1) & ~(sf_sector - 1));
         uint32_t rsize  = rend - rstart;
         uint32_t done   = 0;
-        ESP_LOGI(FW_TAG, "flash: erasing %u B @0x%08x (%zu chunks of %u)...",
+        ESP_LOGI(FW_TAG, "flash[%s]: erasing %u B @0x%08x (%zu chunks of %u)...",
+                 file_id ? file_id : "-",
                  rsize, rstart,
                  (rsize + sf_chunk - 1) / sf_chunk, sf_chunk);
         flasher_net_flash_set_state(0, NULL);   /* espbrew: job active (erasing) */
@@ -205,7 +238,8 @@ static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
     const uint8_t *p = buf;
     size_t remaining = size;
     size_t written = 0;
-    ESP_LOGI(FW_TAG, "flash: writing %" PRIu32 " B @0x%08x (erase=%d), %zu chunks of %zu",
+    ESP_LOGI(FW_TAG, "flash[%s]: writing %" PRIu32 " B @0x%08x (erase=%d), %zu chunks of %zu",
+             file_id ? file_id : "-",
              (uint32_t)size, offset, (int)erase,
              (size + sizeof(payload) - 1) / sizeof(payload), sizeof(payload));
     led_state_set(LED_STATE_FLASH);   /* status LED: cycling green */
@@ -244,23 +278,33 @@ static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
          * instead of running the new image (the previous "wait for USB
          * disconnect" never fired, because USB-Serial-JTAG stays enumerated
          * across the C3 reboot). */
-        ESP_LOGI(FW_TAG, "flash: resetting C3 into new firmware");
+        ESP_LOGI(FW_TAG, "flash: resetting into new firmware");
         esp_loader_reset_target(&loader);
         led_state_reboot_flash();   /* status LED: quick white flash */
-        /* Give the C3 a moment to leave download mode (and let any USB
-         * re-enumeration settle) before we tear the port down. */
-        vTaskDelay(pdMS_TO_TICKS(500));
     } else {
-        ESP_LOGW(FW_TAG, "flash_finish: %s (C3 already rebooted; image still written)", err_str(ferr));
+        ESP_LOGW(FW_TAG, "flash_finish: %s (image still written)", err_str(ferr));
     }
+
+    /* Let the target finish rebooting and re-enumerate its USB before we tear
+     * the port down.  This lets the USB-host disconnect/re-enumeration handler
+     * run (flagging the port) so cdc_acm_host_close() does not hit an
+     * already-released interface (ESP_ERR_INVALID_STATE -> abort).  Harmless
+     * extra delay on targets whose USB stays enumerated (C3 over
+     * USB-Serial-JTAG). */
+    vTaskDelay(pdMS_TO_TICKS(500));
 
     /* USB-Serial-JTAG stays enumerated across the C3 reboot, so unlike the
      * plain-CDC example this port mirrors there is no USB "disconnect" to wait
      * for.  The interface is still valid here, so the normal deinit is safe —
-     * the port's `_disconnected` guard still protects the rare case the link
-     * drops during the reset (it then skips the panicking cdc_acm_host_close). */
+     * the port's `_disconnected` guard still protects the case the link drops
+     * or the target re-enumerates during the reset (it then skips the panicking
+     * cdc_acm_host_close). */
     esp_loader_deinit(&loader);
-    flasher_net_flash_set_state(100, NULL);
+    /* Flash is truly done now (write loop + flash_finish + teardown).  Signal
+     * completion EXPLICITLY so the /progress WebSocket relays `complete` and
+     * closes the connection only after the board has finished writing — not
+     * while a mid-flash phase (erase/write) merely reports 100%. */
+    flasher_net_flash_complete();
     led_state_set(LED_STATE_IDLE);   /* status LED: green, waiting for another job */
     ESP_LOGI(FW_TAG, "flash: wrote %" PRIu32 " B total", (uint32_t)written);
     ESP_LOGI(FW_TAG, "flash complete");
@@ -293,11 +337,13 @@ static void flash_worker(void *arg)
         }
 
         flasher_net_flash_set_state(0, NULL);   /* CONNECTING */
-        esp_loader_error_t err = worker_flash(fw, fw_size, job.offset, job.erase);
+        esp_loader_error_t err = worker_flash(fw, fw_size, job.offset, job.erase,
+                                              job.file_id);
         if (err == ESP_LOADER_SUCCESS) {
             ESP_LOGI(FW_TAG, "flash complete");
         } else {
             ESP_LOGE(FW_TAG, "flash failed: %s", err_str(err));
+            led_state_set(LED_STATE_ERROR);   /* error: pulsing red */
             flasher_net_flash_set_state(0, "flash failed");
         }
     }
@@ -309,16 +355,35 @@ void app_main(void)
 {
     ESP_LOGI(TAG, "=== S31 -> C3 USB flasher (esp-serial-flasher C port) ===");
 
-    /* Bring up cluster-comms first: Ethernet + /logs + /c3logs, and redirect
-     * esp_log into the ring buffer that /logs serves.  This makes the whole
-     * esp_loader path (connect -> SYNC -> flash) observable from the cluster. */
-    ESP_LOGI(TAG, "initialising cluster-comms (Ethernet + HTTP relay)");
+    /* NVS first: the Wi-Fi provisioning manager stores credentials there, so it
+     * must be initialised before flasher_net_init() brings up the manager. */
+    ESP_LOGI(TAG, "initialising NVS");
+    ESP_ERROR_CHECK(nvs_flash_init());
+
+    /* Bring up the onboard WS2812 first (shows BOOT / blue) so the transport-
+     * selection task can drive it as soon as flasher_net_init() creates it. */
+    ESP_ERROR_CHECK(led_state_init());
+
+    /* Fire the status LED to "operational" once a transport has an IP.  Registered
+     * before flasher_net_init() so the transport-selection task can call it. */
+    flasher_net_register_ip_hook(dhcp_ready);
+
+    /* Bring up cluster-comms: Ethernet + Wi-Fi + SoftAP provisioning, then start
+     * the transport-selection task.  The esp_http_server relay (/logs, /c3logs,
+     * and the espbrew flash API) is started by that task once a transport is up,
+     * so the whole esp_loader path (connect -> SYNC -> flash) stays observable
+     * from the cluster regardless of transport. */
+    ESP_LOGI(TAG, "initialising cluster-comms (Ethernet + Wi-Fi + HTTP relay)");
     ESP_ERROR_CHECK(flasher_net_init());
 
-    /* Fire the status LED to "operational" once DHCP hands us an IP, and bring
-     * up the onboard WS2812 (shows BOOT / blue until then). */
-    flasher_net_register_ip_hook(dhcp_ready);
-    ESP_ERROR_CHECK(led_state_init());
+#if CONFIG_FEA_CAMERA
+    /* On-board DVP camera (ESP32-S31 Korvo-1 only, gated by CONFIG_FEA_CAMERA).
+     * Bring up the camera and register espbrew's /api/v1/cameras* endpoints on
+     * the flasher server that flasher_net_init() just started.  Non-fatal: the
+     * flasher relay keeps working even if the camera fails to come up. */
+    ESP_LOGI(TAG, "initialising on-board camera (Korvo)");
+    ESP_ERROR_CHECK_WITHOUT_ABORT(camera_server_init());
+#endif
 
     /* Install the USB host driver (once). */
     ESP_LOGI(TAG, "installing USB host");
@@ -355,7 +420,7 @@ void app_main(void)
     }
 
     ESP_LOGI(TAG, "ready. flash the C3 with:");
-    ESP_LOGI(TAG, "  ESPBPREW_CLUSTER=http://192.168.88.250 espbrew flash");
+    ESP_LOGI(TAG, "  ESPBREW_CLUSTER=<espbrew-host> espbrew flash");
     /* app_main idles here; the flash_worker task does the flashing. */
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(1000));

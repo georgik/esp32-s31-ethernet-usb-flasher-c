@@ -1,0 +1,12 @@
+# Per-board defconfig for the ESP32-S31 *coreboard* (Gigabit Ethernet).
+#
+# This is a MINIMAL override file — it only lists the options that differ from
+# sdkconfig.defaults.  Everything else is inherited from sdkconfig.defaults.
+# It is merged AFTER sdkconfig.defaults when building:
+#
+#     idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.coreboard" build
+#
+# The coreboard has Gigabit Ethernet (RGMII EMAC), so the Ethernet transport is
+# enabled.  CONFIG_FEA_TRANSPORT_ETH defaults to y, so this line is mostly
+# documentation — but it makes the coreboard build explicit and self-describing.
+CONFIG_FEA_TRANSPORT_ETH=y

@@ -7,6 +7,7 @@
 #pragma once
 
 #include "esp_err.h"
+#include "esp_http_server.h"   /* httpd_uri_t: used by flasher_net_register_uri_handler() */
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +68,19 @@ void flasher_net_c3log_set_capture_hook(void (*hook)(const uint8_t *data, size_t
  * @param[in] hook  function called with no arguments; may be NULL.
  */
 void flasher_net_register_ip_hook(void (*hook)(void));
+
+/**
+ * @brief Register an extra URI handler on the running flasher HTTP server.
+ *
+ * Lets a feature-gated companion component (e.g. the camera_server on the
+ * Korvo board) add its own endpoints to the SAME esp_http_server instance that
+ * serves the flasher relay, so one server serves every board regardless of
+ * transport.  Safe to call once, after flasher_net_init() has started the
+ * server; a no-op (with a warning) if called too early.
+ *
+ * @param[in] uri  the handler to register (see esp_http_server httpd_uri_t).
+ */
+void flasher_net_register_uri_handler(const httpd_uri_t *uri);
 
 /*
  * espbrew cluster flash API.
@@ -129,6 +143,17 @@ const uint8_t *flasher_net_flash_get_upload(const char *file_id, size_t *size);
  * @param[in] error     human-readable error, or NULL.
  */
 void flasher_net_flash_set_state(uint32_t progress, const char *error);
+
+/**
+ * @brief Signal that the flash job has fully completed.
+ *
+ * Sets the terminal flash state that the `/progress` WebSocket relays as the
+ * final `complete` message (and closes the connection).  Call this only after
+ * the write loop, flash_finish and the port teardown are all done — NOT when a
+ * mid-flash phase (e.g. erase) merely reaches 100% progress.  See
+ * flasher_net_flash_set_state().
+ */
+void flasher_net_flash_complete(void);
 
 #ifdef __cplusplus
 }
