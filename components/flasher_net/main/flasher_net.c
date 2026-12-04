@@ -35,8 +35,11 @@
 #include "esp_heap_caps.h"  /* heap_caps_get_free_heap_size: free PSRAM specifically */
 #include "esp_rom_sys.h"   /* esp_rom_printf: raw UART, bypasses esp_log_set_vprintf */
 #include "nvs_flash.h"     /* NVS: stores Wi-Fi credentials used by network_provisioning */
+#include "esp_timer.h"     /* esp_timer_get_time: wall-clock-ish timestamps for logs */
 #include "flasher_net.h"   /* public cluster-API declarations */
 #include "led_state.h"     /* led_state_set() + LED_STATE_* (transport feedback) */
+#include "framebuffer.h"   /* esp_lcd_screenshot framebuffer collector + PNG */
+#include "camera_server.h" /* on-board camera capture (CONFIG_FEA_CAMERA) */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -132,6 +135,7 @@ static esp_err_t httpd_handler_submit(httpd_req_t *r);
 static esp_err_t httpd_handler_progress(httpd_req_t *r);
 static esp_err_t progress_post_handshake_cb(httpd_req_t *r);
 static bool progress_uri_match(const char *reference_uri, const char *uri, size_t len);
+static esp_err_t httpd_handler_snap(httpd_req_t *r);
 
 /* ─── S31 log ring buffer (served by /logs) ─────────────────────────────── */
 static uint8_t  s_s31_ring[LOG_RING_SIZE];
@@ -610,6 +614,10 @@ static httpd_handle_t start_flasher_httpd(void)
         .handler = httpd_handler_progress, .is_websocket = true,
         .ws_post_handshake_cb = progress_post_handshake_cb,   /* stream w/o a client frame */
     };
+    static const httpd_uri_t snap = {
+        .uri = "/api/v1/devices/snap", .method = HTTP_POST,
+        .handler = httpd_handler_snap,
+    };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &index));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &logs));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &c3logs));
@@ -617,6 +625,7 @@ static httpd_handle_t start_flasher_httpd(void)
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &upload));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &submit));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &progress));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &snap));
 
     ESP_LOGI(TAG, "HTTP server up on port %d", config.server_port);
     return server;
@@ -856,18 +865,37 @@ static void ws_close_frame_fd(httpd_handle_t hd, int fd)
 
 /* ─── espbrew cluster API: HTTP handlers ────────────────────────────────── */
 
-/* GET /api/v1/devices — advertise the attached C3 so the espbrew client can
+/* GET /api/v1/devices — advertise the relayed target so the espbrew client can
  * select it.  The client filters on status=="available" and uses `path` as the
- * selector in the subsequent flash request. */
+ * selector in the subsequent flash request.
+ *
+ * The advertised identity (node_id, device_id, chip_type, board_model, vid/pid)
+ * comes from Kconfig so each board sets its own values in its sdkconfig — see
+ * components/flasher_net/Kconfig.projbuild (ESPBREW_*_DEVICE_*).  The flash
+ * relay itself auto-detects the target chip at runtime, so these fields are only
+ * for espbrew client-side selection/display, never for the flash path. */
 static esp_err_t httpd_handler_devices(httpd_req_t *r)
 {
-    const char *json =
-        "[{\"device_id\":\"esp32c3-0001\",\"path\":\"/dev/ttyACM0\","
-        "\"real_path\":\"/dev/ttyACM0\",\"vid\":\"0x303a\","
-        "\"pid\":\"0x1001\",\"status\":\"available\","
-        "\"connected\":true,\"node_id\":\"s31-function-core\","
-        "\"chip_type\":\"esp32c3\",\"board_model\":\"ESP32-C3\","
-        "\"tags\":[],\"aliases\":[],\"reserved_by\":\"\"}]";
+    char json[512];
+    int n = snprintf(json, sizeof(json),
+        "[{\"device_id\":\"%s\",\"path\":\"%s\","
+        "\"real_path\":\"%s\",\"vid\":\"%s\","
+        "\"pid\":\"%s\",\"status\":\"available\","
+        "\"connected\":true,\"node_id\":\"%s\","
+        "\"chip_type\":\"%s\",\"board_model\":\"%s\","
+        "\"tags\":[],\"aliases\":[],\"reserved_by\":\"\"}]",
+        CONFIG_ESPBREW_DEVICE_ID,
+        CONFIG_ESPBREW_DEVICE_PATH,
+        CONFIG_ESPBREW_DEVICE_PATH,
+        CONFIG_ESPBREW_DEVICE_VID,
+        CONFIG_ESPBREW_DEVICE_PID,
+        CONFIG_ESPBREW_NODE_ID,
+        CONFIG_ESPBREW_DEVICE_CHIP,
+        CONFIG_ESPBREW_DEVICE_BOARD);
+    if (n < 0 || (size_t)n >= sizeof(json)) {
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                   "device list too long");
+    }
     httpd_resp_set_type(r, "application/json");
     httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
     httpd_resp_sendstr(r, json);
@@ -1028,7 +1056,7 @@ static esp_err_t httpd_handler_submit(httpd_req_t *r)
     job.offset = offset;
     job.erase = erase;
     snprintf(job.device_path, sizeof(job.device_path),
-             "%s", device_path[0] ? device_path : "/dev/ttyACM0");
+             "%s", device_path[0] ? device_path : CONFIG_ESPBREW_DEVICE_PATH);
 
     if (xQueueSend(s_job_queue, &job, pdMS_TO_TICKS(10000)) != pdTRUE) {
         httpd_resp_set_status(r, "503 Service Unavailable");
@@ -1209,6 +1237,539 @@ static esp_err_t progress_post_handshake_cb(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* ─── espbrew cluster API: snap (monitor + capture) ─────────────────────── */
+/*
+ * POST /api/v1/devices/snap?device_id=<id>
+ *
+ * Mirrors the espbrew leader's snap: monitor the relayed serial for a fixed
+ * duration, extract the esp_lcd_screenshot framebuffer dump from it (PNG), and
+ * optionally capture the on-board camera (JPEG).  The client (espbrew-go
+ * internal/cluster) decodes:
+ *
+ *     result.metadata{...}, result.logs[], result.image_base64,
+ *     result.framebuffer.framebuffer_base64
+ *
+ * The httpd handler parses the request, spawns snap_task() which does the
+ * (potentially long) monitor+capture and builds the response JSON, then waits
+ * on a semaphore before replying.  This mirrors the leader, whose handler also
+ * blocks for the whole monitor window.  Only one snap runs at a time.
+ */
+
+#define SNAP_MAX_LOG_BYTES  (256 * 1024)  /* cap accumulated serial logs  */
+#define SNAP_DRAIN_BUF      (16 * 1024)   /* per-poll ring drain chunk     */
+#define SNAP_POLL_MS        50
+#define SNAP_BAUD           115200
+
+/* Large, snap-only staging buffers (camera JPEG base64, PNG image, framebuffer
+ * base64).  These are too big for the ~488 KB on-chip SRAM, so they live in
+ * PSRAM via heap_caps_malloc(MALLOC_CAP_SPIRAM) and are freed at task exit. */
+#define SNAP_CAM_B64_SIZE   (200 * 1024)
+#define SNAP_PNG_SIZE       (64 * 1024)
+#define SNAP_FB_B64_SIZE    (128 * 1024)
+
+/* Allocate a staging buffer, preferring PSRAM; fall back to internal SRAM.
+ * Returns NULL if neither pool has room. */
+static void *snap_alloc(size_t size)
+{
+    void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    if (p == NULL) {
+        p = heap_caps_malloc(size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    }
+    return p;
+}
+
+/* Inbound snap request flags, set by the handler and read by the task. */
+static int    s_snap_duration = 10;
+static bool   s_snap_skip_capture = false;
+static bool   s_snap_skip_monitor = false;
+static bool   s_snap_framebuffer = false;
+static bool   s_snap_skip_flash = false;
+static char   s_snap_camera_id[64];
+
+/* Serial drain state (single active snap). */
+typedef struct {
+    framebuffer_t fb;
+    size_t        s_next;   /* ring offset of next byte to consume */
+    size_t        log_len;  /* bytes used in log_lines */
+    size_t        log_cap;  /* bytes allocated for log_lines */
+    char        *log_lines; /* accumulated raw log lines ('\n'-joined) */
+    int           log_count;
+    char          pending[512];
+    size_t        pending_len;
+} snap_ctx_t;
+
+/* Response + synchronization handed to snap_task(). */
+typedef struct {
+    httpd_handle_t  hd;
+    int             fd;
+    SemaphoreHandle_t done_sem;
+    char         *resp;
+    size_t        resp_len;
+    size_t        resp_cap;
+    int           status;   /* 0 = 200, non-zero = http error code */
+} snap_state_t;
+
+static snap_ctx_t  *s_snap_ctx = NULL;
+static snap_state_t *s_snap_state = NULL;
+static char         s_snap_counter;
+
+/* Grow `st->resp` to fit n more bytes, then return a pointer into it. */
+static char *snap_grow(snap_state_t *st, size_t n)
+{
+    if (st->resp_len + n + 1 > st->resp_cap) {
+        size_t newcap = st->resp_cap ? st->resp_cap : 8192;
+        while (newcap < st->resp_len + n + 1) {
+            newcap *= 2;
+        }
+        char *nb = malloc(newcap);
+        if (nb == NULL) {
+            return NULL;
+        }
+        if (st->resp_len > 0) {
+            memcpy(nb, st->resp, st->resp_len);
+        }
+        free(st->resp);
+        st->resp = nb;
+        st->resp_cap = (int)newcap;
+    }
+    return st->resp + st->resp_len;
+}
+
+/* Append a formatted chunk to the response buffer. Returns 0 on success. */
+static int snap_append(snap_state_t *st, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) {
+        return -1;
+    }
+    char *p = snap_grow(st, (size_t)need);
+    if (p == NULL) {
+        return -1;
+    }
+    va_start(ap, fmt);
+    int n = vsnprintf(p, (size_t)need + 1, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return -1;
+    }
+    st->resp_len += (size_t)n;
+    return 0;
+}
+
+/* Append a JSON-escaped string literal (with surrounding quotes). */
+static void snap_json_str(snap_state_t *st, const char *s, size_t n)
+{
+    snap_append(st, "\"");
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        switch (c) {
+        case '"':  snap_append(st, "\\\""); break;
+        case '\\': snap_append(st, "\\\\"); break;
+        case '\b': snap_append(st, "\\b");  break;
+        case '\f': snap_append(st, "\\f");  break;
+        case '\n': snap_append(st, "\\n");  break;
+        case '\r': snap_append(st, "\\r");  break;
+        case '\t': snap_append(st, "\\t");  break;
+        default:
+            if (c < 0x20) {
+                snap_append(st, "\\u%04x", c);
+            } else {
+                snap_append(st, "%c", c);
+            }
+        }
+    }
+    snap_append(st, "\"");
+}
+
+/* RFC3339-ish timestamp anchored at the 1970 epoch using boot time. */
+static void snap_timestamp(char *buf, size_t n)
+{
+    int64_t us = esp_timer_get_time();
+    uint64_t sec = (uint64_t)(us / 1000000);
+    uint64_t frac = (uint64_t)(us % 1000000);
+    snprintf(buf, n, "1970-01-01T%02llu:%02llu:%02llu.%06lluZ",
+             (unsigned long long)(sec / 3600),
+             (unsigned long long)((sec % 3600) / 60),
+             (unsigned long long)(sec % 60),
+             frac);
+}
+
+/* Append one raw serial line to the accumulated log buffer (byte-capped). */
+static void snap_add_log_line(snap_ctx_t *ctx, const char *line)
+{
+    size_t n = strlen(line);
+    if (n == 0) {
+        return;
+    }
+    if (ctx->log_len + n + 1 > (size_t)SNAP_MAX_LOG_BYTES) {
+        return;   /* keep the accumulated log bounded */
+    }
+    if (ctx->log_len + n + 1 > ctx->log_cap) {
+        size_t newcap = ctx->log_cap ? ctx->log_cap : 4096;
+        while (newcap < ctx->log_len + n + 1) {
+            newcap *= 2;
+        }
+        char *nb = realloc(ctx->log_lines, newcap);
+        if (nb == NULL) {
+            return;
+        }
+        ctx->log_lines = nb;
+        ctx->log_cap = newcap;
+    }
+    memcpy(ctx->log_lines + ctx->log_len, line, n);
+    ctx->log_len += n;
+    ctx->log_lines[ctx->log_len++] = '\n';
+    ctx->log_count++;
+}
+
+/* Emit the accumulated logs as the result.logs JSON array. */
+static void snap_emit_logs(snap_state_t *st, snap_ctx_t *ctx)
+{
+    snap_append(st, ",\"logs\":[");
+    int first = 1;
+    size_t i = 0;
+    while (i < ctx->log_len) {
+        size_t start = i;
+        while (i < ctx->log_len && ctx->log_lines[i] != '\n') {
+            i++;
+        }
+        size_t len = (i < ctx->log_len) ? (i - start) : (ctx->log_len - start);
+        while (len > 0 && ctx->log_lines[start + len - 1] == '\r') {
+            len--;
+        }
+        if (!first) {
+            snap_append(st, ",");
+        }
+        first = 0;
+        char ts[48];
+        snap_timestamp(ts, sizeof(ts));
+        snap_append(st, "{\"timestamp\":");
+        snap_json_str(st, ts, strlen(ts));
+        snap_append(st, ",\"message\":");
+        snap_json_str(st, ctx->log_lines + start, len);
+        snap_append(st, ",\"level\":\"\",\"source\":\"serial\"}");
+        if (i < ctx->log_len) {
+            i++;
+        }
+    }
+    snap_append(st, "]");
+}
+
+/* Process one complete serial line: feed the framebuffer collector, and keep
+ * it in the log only if the collector did not consume it. */
+static void snap_process_line(snap_ctx_t *ctx);
+
+/*
+ * Drain newly-arrived bytes from the C3 relay ring and feed them to the
+ * framebuffer collector / log accumulator.  We track the consumed ring offset
+ * (`s_next`) so only bytes written since the previous poll are processed; the
+ * ring overwrites old data, so we cap to what is still valid.
+ */
+static void snap_drain(snap_ctx_t *ctx)
+{
+    size_t head, count;
+    if (xSemaphoreTake(s_c3_mutex, 0) == pdTRUE) {
+        head = s_c3_head;
+        count = s_c3_count;
+        xSemaphoreGive(s_c3_mutex);
+    } else {
+        return;
+    }
+
+    size_t new_count;
+    if (head >= ctx->s_next) {
+        new_count = head - ctx->s_next;
+    } else {
+        new_count = LOG_RING_SIZE - ctx->s_next + head;
+    }
+    if (new_count > count) {
+        new_count = count;   /* fell behind: take what is still valid */
+    }
+    if (new_count == 0) {
+        return;
+    }
+
+    size_t to_read = new_count;
+    if (to_read > SNAP_DRAIN_BUF) {
+        to_read = SNAP_DRAIN_BUF;
+    }
+
+    uint8_t *tmp = (uint8_t *)snap_alloc((size_t)SNAP_DRAIN_BUF);
+    if (tmp == NULL) {
+        return;   /* out of memory: retry on next poll */
+    }
+    size_t off = ctx->s_next;
+    size_t first = (off + to_read <= LOG_RING_SIZE) ? to_read
+                                                    : (LOG_RING_SIZE - off);
+    memcpy(tmp, s_c3_ring + off, first);
+    if (to_read > first) {
+        memcpy(tmp + first, s_c3_ring, to_read - first);
+    }
+
+    for (size_t i = 0; i < to_read; i++) {
+        char ch = (char)tmp[i];
+        if (ch == '\n') {
+            ctx->pending[ctx->pending_len] = 0;
+            snap_process_line(ctx);
+            ctx->pending_len = 0;
+        } else if (ctx->pending_len < sizeof(ctx->pending) - 1) {
+            ctx->pending[ctx->pending_len++] = ch;
+        }
+    }
+    /* Advance only what we actually consumed; the remainder is retried next
+     * poll (bounded, since the ring writes far slower than we drain). */
+    ctx->s_next = (ctx->s_next + to_read) % LOG_RING_SIZE;
+    free(tmp);
+}
+
+/* Process one complete serial line: feed the framebuffer collector, and keep
+ * it in the log only if the collector did not consume it. */
+static void snap_process_line(snap_ctx_t *ctx)
+{
+    char line[512];
+    size_t n = ctx->pending_len;
+    while (n > 0 && (ctx->pending[n - 1] == '\r' || ctx->pending[n - 1] == '\n')) {
+        n--;
+    }
+    if (n >= sizeof(line)) {
+        n = sizeof(line) - 1;
+    }
+    memcpy(line, ctx->pending, n);
+    line[n] = 0;
+
+    if (!framebuffer_feed(&ctx->fb, line)) {
+        snap_add_log_line(ctx, line);
+    }
+}
+
+/*
+ * Snap worker task.  Monitors the relayed serial, extracts the framebuffer,
+ * optionally captures the camera, then builds the espbrew snap response into
+ * `st->resp` and signals `st->done_sem`.  Runs outside the httpd task.
+ */
+static void snap_task(void *arg)
+{
+    snap_state_t *st = (snap_state_t *)arg;
+    snap_ctx_t ctx;
+    framebuffer_new(&ctx.fb);
+    ctx.s_next = 0;
+    ctx.log_len = 0;
+    ctx.log_cap = 0;
+    ctx.log_lines = NULL;
+    ctx.log_count = 0;
+    ctx.pending_len = 0;
+    s_snap_ctx = &ctx;
+
+    uint64_t t0 = esp_timer_get_time();
+    int total_ms = s_snap_duration * 1000;
+
+    if (!s_snap_skip_monitor) {
+        /* Poll the relay ring until the monitor window elapses. */
+        int elapsed_ms = 0;
+        while (elapsed_ms < total_ms) {
+            snap_drain(&ctx);
+            vTaskDelay(pdMS_TO_TICKS(SNAP_POLL_MS));
+            elapsed_ms += SNAP_POLL_MS;
+        }
+        /* Final drain so the tail of the window is included. */
+        snap_drain(&ctx);
+    }
+
+    /* Framebuffer (requires the serial we just monitored). */
+    int fb_w = 0, fb_h = 0, fb_png_size = 0;
+    uint8_t *png_buf = NULL;
+    uint8_t *png_ptr = NULL;
+
+    png_buf = (uint8_t *)snap_alloc(SNAP_PNG_SIZE);
+    if (s_snap_framebuffer && !s_snap_skip_monitor &&
+        ctx.fb.state == FB_STATE_DONE) {
+        size_t png_size = framebuffer_png(&ctx.fb, png_buf, SNAP_PNG_SIZE);
+        if (png_size > 0) {
+            png_ptr = png_buf;
+            fb_png_size = (int)png_size;
+            fb_w = ctx.fb.width;
+            fb_h = ctx.fb.height;
+        }
+    }
+
+    /* Camera capture (JPEG, base64). */
+    char *cam_buf = NULL;
+    size_t cam_b64_len = 0;
+    bool capture_ok = false;
+
+    cam_buf = (char *)snap_alloc(SNAP_CAM_B64_SIZE);
+    if (!s_snap_skip_capture) {
+        if (cam_buf != NULL &&
+            camera_server_capture_b64(cam_buf, SNAP_CAM_B64_SIZE, 75)) {
+            cam_b64_len = strlen(cam_buf);
+            capture_ok = true;
+        }
+    }
+
+    uint64_t dur_ms = (esp_timer_get_time() - t0) / 1000;
+
+    char snap_id[32];
+    snprintf(snap_id, sizeof(snap_id), "snap_%08x",
+             (unsigned)((esp_timer_get_time() ^ (++s_snap_counter)) &
+                        0xffffffff));
+
+    /* result.metadata */
+    snap_append(st, "{\"metadata\":{");
+    snap_append(st, "\"snap_id\":");
+    snap_json_str(st, snap_id, strlen(snap_id));
+    snap_append(st, ",\"timestamp\":");
+    {
+        char ts[48];
+        snap_timestamp(ts, sizeof(ts));
+        snap_json_str(st, ts, strlen(ts));
+    }
+    snap_append(st, ",\"duration_ms\":%llu", (unsigned long long)dur_ms);
+    snap_append(st, ",\"device_path\":\"%s\"", CONFIG_ESPBREW_DEVICE_PATH);
+    snap_append(st, ",\"flash_enabled\":false");
+    snap_append(st, ",\"flash_skipped\":%s",
+                s_snap_skip_flash ? "true" : "false");
+    snap_append(st, ",\"monitor_enabled\":%s",
+                !s_snap_skip_monitor ? "true" : "false");
+    snap_append(st, ",\"monitor_baud\":%d", SNAP_BAUD);
+    snap_append(st, ",\"log_entry_count\":%d", ctx.log_count);
+    snap_append(st, ",\"capture_enabled\":%s", capture_ok ? "true" : "false");
+    snap_append(st, ",\"camera_id\":");
+    snap_json_str(st, s_snap_camera_id, strlen(s_snap_camera_id));
+    snap_append(st, ",\"image_format\":%s",
+                capture_ok ? "\"jpeg\"" : "null");
+    snap_append(st, ",\"image_size\":%d", capture_ok ? (int)cam_b64_len : 0);
+    snap_append(st, ",\"framebuffer_width\":%d", fb_w);
+    snap_append(st, ",\"framebuffer_height\":%d", fb_h);
+    snap_append(st, ",\"framebuffer_fourcc\":%s",
+                fb_png_size ? "\"RGBL\"" : "null");
+    snap_append(st, ",\"framebuffer_png_size\":%d", fb_png_size);
+    snap_append(st, ",\"status\":\"success\"}");
+
+    /* result.logs */
+    snap_emit_logs(st, &ctx);
+
+    /* result.image_base64 */
+    if (capture_ok) {
+        snap_append(st, ",\"image_base64\":");
+        snap_json_str(st, cam_buf, cam_b64_len);
+    }
+
+    /* result.framebuffer */
+    if (png_ptr != NULL) {
+        char *fb_b64 = NULL;
+        size_t fb_b64_len = 0;
+        fb_b64 = (char *)snap_alloc(SNAP_FB_B64_SIZE);
+        if (fb_b64 != NULL) {
+            fb_b64_len = fb_b64_encode(png_ptr, (size_t)fb_png_size,
+                                       fb_b64, SNAP_FB_B64_SIZE);
+        }
+        if (fb_b64_len == 0) {
+            st->status = 500;
+        } else {
+            snap_append(st, ",\"framebuffer\":{");
+            snap_append(st, "\"width\":%d,\"height\":%d,\"fourcc\":\"RGBL\"",
+                        fb_w, fb_h);
+            snap_append(st, ",\"png_size\":%d", fb_png_size);
+            snap_append(st, ",\"framebuffer_base64\":");
+            snap_json_str(st, fb_b64, fb_b64_len);
+            snap_append(st, "}");
+        }
+        free(fb_b64);
+    }
+
+    snap_append(st, "}");   /* close result */
+
+    framebuffer_free(&ctx.fb);
+    free(png_buf);
+    free(cam_buf);
+    free(ctx.log_lines);
+    s_snap_ctx = NULL;
+
+    if (st->done_sem != NULL) {
+        xSemaphoreGive(st->done_sem);
+    }
+    vTaskDelete(NULL);
+}
+
+/* POST /api/v1/devices/snap — parse the request, kick off snap_task(), and
+ * wait for it before replying.  See the block comment above. */
+static esp_err_t httpd_handler_snap(httpd_req_t *r)
+{
+    size_t clen = 0;
+    uint8_t *body = read_body(r, &clen);
+    if (body == NULL) {
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                   "out of memory");
+    }
+
+    /* Reset the shared request state, then parse the inbound JSON. */
+    s_snap_duration = (int)json_get_u32((const char *)body, "duration", 10);
+    if (s_snap_duration <= 0) {
+        s_snap_duration = 10;
+    }
+    s_snap_skip_capture   = !json_get_bool((const char *)body, "skip_capture", false);
+    s_snap_skip_monitor   = json_get_bool((const char *)body, "skip_monitor", false);
+    s_snap_framebuffer    = json_get_bool((const char *)body, "framebuffer", false);
+    s_snap_skip_flash     = json_get_bool((const char *)body, "skip_flash", true);
+    json_get_str((const char *)body, "camera_id", s_snap_camera_id,
+                 sizeof(s_snap_camera_id));
+
+    uint64_t wait_ms = (uint64_t)s_snap_duration * 1000 + 15000;
+
+    snap_state_t *st = calloc(1, sizeof(*st));
+    if (st == NULL) {
+        free(body);
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                   "out of memory");
+    }
+    st->done_sem = xSemaphoreCreateBinary();
+    if (st->done_sem == NULL) {
+        free(st);
+        free(body);
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                   "out of memory");
+    }
+    /* Binary semaphore starts "not given"; the task gives it when done. */
+    s_snap_state = st;
+
+    if (xTaskCreate(snap_task, "snap", 16384, st, 8, NULL) != pdTRUE) {
+        vSemaphoreDelete(st->done_sem);
+        free(st);
+        free(body);
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                   "cannot start snap task");
+    }
+    free(body);
+
+    /* Wait for the worker (bounded by the monitor window + margin). */
+    if (xSemaphoreTake(st->done_sem, pdMS_TO_TICKS((size_t)wait_ms)) != pdTRUE) {
+        vSemaphoreDelete(st->done_sem);
+        free(st);
+        httpd_resp_set_status(r, "504 Gateway Timeout");
+        httpd_resp_set_type(r, "application/json");
+        httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+        return httpd_resp_sendstr(r, "{\"error\":\"snap timed out\"}");
+    }
+
+    /* A non-zero st->status means the worker hit an internal error. */
+    if (st->status != 0) {
+        char status[32];
+        snprintf(status, sizeof(status), "%d", st->status);
+        httpd_resp_set_status(r, status);
+    }
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+
+    esp_err_t ret = httpd_resp_sendstr(r, st->resp ? st->resp : "{}");
+    free(st->resp);
+    vSemaphoreDelete(st->done_sem);
+    free(st);
+    return ret;
+}
+
 /* ─── espbrew cluster API: public API (state + queue) ───────────────────── */
 
 void flasher_net_flash_set_state(uint32_t progress, const char *error)
@@ -1278,10 +1839,22 @@ const uint8_t *flasher_net_flash_get_upload(const char *file_id, size_t *size)
 
 esp_err_t flasher_net_flash_next_job(flasher_net_flash_job_t *job)
 {
+    return flasher_net_flash_next_job_timeout(job, portMAX_DELAY);
+}
+
+/*
+ * Timeout variant of flasher_net_flash_next_job().  Returns ESP_ERR_TIMEOUT if
+ * no job arrives within `timeout` ticks.  The flash worker uses this to detect
+ * end-of-session: once the job queue has been quiet for that long the espbrew
+ * client has submitted every partition, so the worker resets the target once
+ * and closes the flash session (see flash_worker in main/main.c).
+ */
+esp_err_t flasher_net_flash_next_job_timeout(flasher_net_flash_job_t *job, TickType_t timeout)
+{
     if (job == NULL || s_job_queue == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (xQueueReceive(s_job_queue, job, portMAX_DELAY) != pdTRUE) {
+    if (xQueueReceive(s_job_queue, job, timeout) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
     return ESP_OK;

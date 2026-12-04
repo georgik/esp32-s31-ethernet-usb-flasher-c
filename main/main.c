@@ -53,6 +53,19 @@ static const char *TAG = "s31_flash";
 static const char *FW_TAG = "fw";
 
 /*
+ * End-of-session idle timeout (ms).  After the last partition is written the
+ * espbrew client submits nothing more, so once the job queue has been quiet for
+ * this long we know the whole flash operation is done: we reset the target
+ * (boot the new firmware) and close the session.  This is what lets a
+ * multi-partition ESP-IDF flash (bootloader + partition-table + app) write all
+ * its parts while the target stays in download mode — the reset happens ONCE,
+ * after the last partition, not between them.  Chosen comfortably larger than
+ * the inter-partition gap (client waits for each partition's `complete` before
+ * submitting the next, i.e. a single LAN round-trip), so it never fires early.
+ */
+#define FLASH_IDLE_RESET_MS 10000u
+
+/*
  * Fired by flasher_net once a transport (Ethernet or Wi-Fi) has obtained an IP.
  * The board is now reachable on the cluster, so the status LED goes from boot
  * (blue) to operational (green).  Registered before flasher_net_init() so the
@@ -128,54 +141,33 @@ static const char *err_str(esp_loader_error_t e)
 }
 
 /*
- * Flash a firmware image onto the C3 over the USB CDC-ACM link, exactly like
- * esp-serial-flasher's C path.  `buf`/`size` are the image bytes (staged in
- * PSRAM by the cluster API), `offset`/`erase` come from the submit request.
+ * Flash a single firmware partition onto the target over the USB CDC-ACM link,
+ * exactly like esp-serial-flasher's C path.  `buf`/`size` are the image bytes
+ * (staged in PSRAM by the cluster API), `offset`/`erase` come from the submit
+ * request.  `loader` is the already-initialised, already-connected flash
+ * session (owned by flash_worker) — this function only erases + writes +
+ * finishes; it deliberately does NOT reset the target and does NOT tear the
+ * port down, so a multi-partition flash (bootloader + partition-table + app)
+ * can write all its parts while the target stays in download mode.  The single
+ * end-of-session reset is done by flash_worker after the last partition.
  *
  * Returns ESP_LOADER_SUCCESS when the write loop completes.  esp_loader_flash_finish
- * may return TIMEOUT/INVALID_RESPONSE because the C3 reboots into the freshly
- * written firmware and drops the USB link before the MD5 ack — that is expected
- * and is treated as success here (the image is on the C3, it just could not be
- * verified over a link that is now gone).
+ * may return TIMEOUT/INVALID_RESPONSE because the target may reboot into the
+ * freshly written firmware and drop the USB link before the MD5 ack — that is
+ * expected and is treated as success here (the image is on the target, it just
+ * could not be verified over a link that is now gone).
  */
-static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
+static esp_loader_error_t worker_flash(esp_loader_t *loader,
+                                       const uint8_t *buf, size_t size,
                                        uint32_t offset, bool erase,
                                        const char *file_id)
 {
-    /* VID/PID are auto-detected on purpose: set both to USB_VID_PID_AUTO_DETECT
-     * so the port opens *any* attached board without a rebuild. The open path
-     * (esp32_usb_cdc_acm_port.c :: esp32_usb_port_init) then tries, in order and
-     * returning on first success: (1) Espressif USB-Serial-JTAG 0x303a:0x1001,
-     * (2) any CP210x (cp210x_vcp_open, PID 0 = any), (3) any CH340/CH341
-     * (ch34x_vcp_open, PID 0 = any). Because the match happens at runtime, adding
-     * a new board (e.g. a Waveshare that uses one of those bridges) needs NO
-     * firmware rebuild. _is_usb_serial_jtag is set correctly inside each open
-     * branch, so reset/bootloader behaviour stays right. For a bridge outside
-     * these three (FTDI, custom), implement runtime USB enumeration instead — see
-     * wiki/s31-usb-device-support.md. */
-    esp32_usb_cdc_acm_port_t port = {
-        .port.ops = &esp32_usb_cdc_acm_ops,
-        .device_vid = USB_VID_PID_AUTO_DETECT,   // any vendor — see note above
-        .device_pid = USB_VID_PID_AUTO_DETECT,   // any PID
-        .connection_timeout_ms = 1000,
-        .out_buffer_size = 4096,
-    };
-
-    esp_loader_t loader;
-    esp_loader_error_t err = esp_loader_init_serial(&loader, &port.port);
-    if (err != ESP_LOADER_SUCCESS) {
-        ESP_LOGE(FW_TAG, "init_serial failed: %s", err_str(err));
-        return err;
-    }
-
-    esp_loader_connect_args_t cfg = ESP_LOADER_CONNECT_DEFAULT();
-    err = esp_loader_connect(&loader, &cfg);
-    if (err != ESP_LOADER_SUCCESS) {
-        ESP_LOGE(FW_TAG, "connect failed: %s", err_str(err));
-        esp_loader_deinit(&loader);
-        return err;
-    }
-    ESP_LOGI(FW_TAG, "connected to C3 (usb serial jtag)");
+    /* The port + loader session was opened by flash_worker (init + connect) so
+     * the target stays in download mode across every partition of this flash
+     * operation — we only erase + write + finish here, and never reset between
+     * partitions.  VID/PID stay auto-detected; the port is built in flash_worker
+     * (see the note there), exactly as before. */
+    esp_loader_error_t err;   /* session (init/connect/deinit) is owned by flash_worker */
 
     /* Report, up front, exactly what we are about to write: which staged file
      * and which flash sectors it spans.  Flash erase/write granularity is a
@@ -211,7 +203,7 @@ static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
         led_state_set(LED_STATE_ERASE);        /* status LED: cycling orange    */
         for (uint32_t a = rstart; a < rend; a += sf_chunk) {
             uint32_t len = MIN(sf_chunk, rend - a);
-            esp_loader_error_t e2 = esp_loader_flash_erase_region(&loader, a, len);
+            esp_loader_error_t e2 = esp_loader_flash_erase_region(loader, a, len);
             if (e2 != ESP_LOADER_SUCCESS) {
                 ESP_LOGW(FW_TAG, "flash: erase 0x%08x +%u: %s (continuing)", a, len, err_str(e2));
             }
@@ -228,11 +220,10 @@ static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
         .block_size = sizeof(payload),
     };
 
-    err = esp_loader_flash_start(&loader, &fcfg);
+    err = esp_loader_flash_start(loader, &fcfg);
     if (err != ESP_LOADER_SUCCESS) {
         ESP_LOGE(FW_TAG, "flash_start failed: %s", err_str(err));
-        esp_loader_deinit(&loader);
-        return err;
+        return err;   /* session (init/connect/deinit) is owned by flash_worker */
     }
 
     const uint8_t *p = buf;
@@ -247,11 +238,10 @@ static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
     while (remaining > 0) {
         size_t chunk = MIN(remaining, sizeof(payload));
         memcpy(payload, p, chunk);
-        err = esp_loader_flash_write(&loader, &fcfg, payload, (uint32_t)chunk);
+        err = esp_loader_flash_write(loader, &fcfg, payload, (uint32_t)chunk);
         if (err != ESP_LOADER_SUCCESS) {
             ESP_LOGE(FW_TAG, "flash_write failed @%zu B: %s", written, err_str(err));
-            esp_loader_deinit(&loader);
-            return err;
+            return err;   /* session owned by flash_worker — leave it intact */
         }
         p += chunk;
         remaining -= chunk;
@@ -268,65 +258,114 @@ static esp_loader_error_t worker_flash(const uint8_t *buf, size_t size,
         }
     }
 
-    /* The C3 typically reboots into the new firmware here, so the finish/MD5
-     * ack may be lost.  Treat a completed write loop as success regardless. */
-    esp_loader_error_t ferr = esp_loader_flash_finish(&loader, &fcfg);
+    /* The target may reboot into the new firmware here (only after the last
+     * partition, when the session resets it), so the finish/MD5 ack may be
+     * lost.  Treat a completed write loop as success regardless.  We
+     * deliberately do NOT reset the target here — a multi-partition flash must
+     * keep the target in download mode until every partition is written; the
+     * single end-of-session reset is done by flash_worker. */
+    esp_loader_error_t ferr = esp_loader_flash_finish(loader, &fcfg);
     if (ferr == ESP_LOADER_SUCCESS) {
         ESP_LOGI(FW_TAG, "flash verified (MD5 match)");
-        /* The C3 is still in download mode — explicitly reset it so it boots the
-         * freshly-written firmware.  Without this it can sit in the downloader
-         * instead of running the new image (the previous "wait for USB
-         * disconnect" never fired, because USB-Serial-JTAG stays enumerated
-         * across the C3 reboot). */
-        ESP_LOGI(FW_TAG, "flash: resetting into new firmware");
-        esp_loader_reset_target(&loader);
-        led_state_reboot_flash();   /* status LED: quick white flash */
     } else {
         ESP_LOGW(FW_TAG, "flash_finish: %s (image still written)", err_str(ferr));
     }
 
-    /* Let the target finish rebooting and re-enumerate its USB before we tear
-     * the port down.  This lets the USB-host disconnect/re-enumeration handler
-     * run (flagging the port) so cdc_acm_host_close() does not hit an
-     * already-released interface (ESP_ERR_INVALID_STATE -> abort).  Harmless
-     * extra delay on targets whose USB stays enumerated (C3 over
-     * USB-Serial-JTAG). */
-    vTaskDelay(pdMS_TO_TICKS(500));
-
-    /* USB-Serial-JTAG stays enumerated across the C3 reboot, so unlike the
-     * plain-CDC example this port mirrors there is no USB "disconnect" to wait
-     * for.  The interface is still valid here, so the normal deinit is safe —
-     * the port's `_disconnected` guard still protects the case the link drops
-     * or the target re-enumerates during the reset (it then skips the panicking
-     * cdc_acm_host_close). */
-    esp_loader_deinit(&loader);
-    /* Flash is truly done now (write loop + flash_finish + teardown).  Signal
-     * completion EXPLICITLY so the /progress WebSocket relays `complete` and
-     * closes the connection only after the board has finished writing — not
-     * while a mid-flash phase (erase/write) merely reports 100%. */
-    flasher_net_flash_complete();
     led_state_set(LED_STATE_IDLE);   /* status LED: green, waiting for another job */
     ESP_LOGI(FW_TAG, "flash: wrote %" PRIu32 " B total", (uint32_t)written);
-    ESP_LOGI(FW_TAG, "flash complete");
+
+    /* Signal THIS partition's completion so the /progress WebSocket relays
+     * `complete` and closes the connection, letting the client submit the next
+     * partition.  (The whole-session reset happens later, in flash_worker.) */
+    flasher_net_flash_complete();
     return ESP_LOADER_SUCCESS;
 }
 
 /*
- * Flash worker task.  Pulls jobs queued by `POST /api/v1/flash`, flashes the
- * staged firmware onto the C3 over USB, and reports progress.  Each job is a
- * single flash attempt (no re-flashing on disconnect).
+ * Flash worker task.  Pulls jobs queued by `POST /api/v1/flash` and flashes the
+ * staged firmware onto the target over USB.
+ *
+ * A flash operation can span several partitions (Rust client: 1; ESP-IDF
+ * client: bootloader + partition-table + app).  We keep ONE flash session open
+ * across all of them — the port + loader are initialised and connected once, on
+ * the first partition — so the target stays in download mode between partitions.
+ * We reset the target only ONCE, after the last partition, when the job queue
+ * has been quiet for FLASH_IDLE_RESET_MS (the client submits nothing more).
+ * This is what makes the multi-partition ESP-IDF path work: previously the
+ * target was reset after every partition, so partition 2 could never connect.
  */
 static void flash_worker(void *arg)
 {
     (void)arg;
     flasher_net_flash_job_t job;
+
+    /* The USB CDC-ACM host port.  VID/PID are auto-detected on purpose: set
+     * both to USB_VID_PID_AUTO_DETECT so the port opens *any* attached board
+     * without a rebuild.  The open path (esp32_usb_cdc_acm_port.c ::
+     * esp32_usb_port_init) then tries, in order and returning on first
+     * success: (1) Espressif USB-Serial-JTAG 0x303a:0x1001, (2) any CP210x
+     * (PID 0 = any), (3) any CH340/CH341 (PID 0 = any).  Because the match
+     * happens at runtime, adding a new board needs NO firmware rebuild.  See
+     * wiki/s31-usb-device-support.md for bridges outside these three. */
+    esp32_usb_cdc_acm_port_t port = {
+        .port.ops = &esp32_usb_cdc_acm_ops,
+        .device_vid = USB_VID_PID_AUTO_DETECT,   // any vendor — see note above
+        .device_pid = USB_VID_PID_AUTO_DETECT,   // any PID
+        .connection_timeout_ms = 1000,
+        .out_buffer_size = 4096,
+    };
+    esp_loader_t loader;
+    bool session_open = false;
+
     while (1) {
-        if (flasher_net_flash_next_job(&job) != ESP_OK) {
+        /* Wait for the next job.  While a session is open we bound the wait
+         * with FLASH_IDLE_RESET_MS: if no further partition arrives within
+         * that time the client is done, so we reset + close the session.  At
+         * idle (no session) we block forever. */
+        TickType_t wait = session_open ? pdMS_TO_TICKS(FLASH_IDLE_RESET_MS) : portMAX_DELAY;
+        if (flasher_net_flash_next_job_timeout(&job, wait) != ESP_OK) {
+            if (session_open) {
+                /* End of session: reset the target so it boots the freshly
+                 * written firmware, then tear the port down. */
+                ESP_LOGI(FW_TAG, "flash: session idle (%ums), resetting target and closing session",
+                         (unsigned)FLASH_IDLE_RESET_MS);
+                esp_loader_reset_target(&loader);
+                led_state_reboot_flash();   /* status LED: quick white flash */
+                /* Let the target finish rebooting and re-enumerate its USB
+                 * before deinit, so the USB-host handler can flag the port and
+                 * cdc_acm_host_close() does not hit an already-released
+                 * interface (ESP_ERR_INVALID_STATE -> abort). */
+                vTaskDelay(pdMS_TO_TICKS(500));
+                esp_loader_deinit(&loader);
+                session_open = false;
+            }
             continue;
         }
 
         ESP_LOGI(FW_TAG, "job %s: file_id=%s offset=0x%08x erase=%d",
                  "processing", job.file_id, job.offset, (int)job.erase);
+
+        /* Open the flash session on the first partition: initialise + connect
+         * so the target is in download mode.  Subsequent partitions reuse the
+         * same connected loader (no reset between them). */
+        if (!session_open) {
+            esp_loader_error_t err = esp_loader_init_serial(&loader, &port.port);
+            if (err != ESP_LOADER_SUCCESS) {
+                ESP_LOGE(FW_TAG, "init_serial failed: %s", err_str(err));
+                flasher_net_flash_set_state(0, "init failed");
+                continue;
+            }
+            esp_loader_connect_args_t cfg = ESP_LOADER_CONNECT_DEFAULT();
+            err = esp_loader_connect(&loader, &cfg);
+            if (err != ESP_LOADER_SUCCESS) {
+                ESP_LOGE(FW_TAG, "connect failed: %s", err_str(err));
+                esp_loader_deinit(&loader);
+                flasher_net_flash_set_state(0, "connect failed");
+                continue;
+            }
+            ESP_LOGI(FW_TAG, "connected to target (usb serial jtag)");
+            session_open = true;
+        }
 
         size_t fw_size = 0;
         const uint8_t *fw = flasher_net_flash_get_upload(job.file_id, &fw_size);
@@ -337,14 +376,21 @@ static void flash_worker(void *arg)
         }
 
         flasher_net_flash_set_state(0, NULL);   /* CONNECTING */
-        esp_loader_error_t err = worker_flash(fw, fw_size, job.offset, job.erase,
-                                              job.file_id);
+        esp_loader_error_t err = worker_flash(&loader, fw, fw_size, job.offset,
+                                              job.erase, job.file_id);
         if (err == ESP_LOADER_SUCCESS) {
             ESP_LOGI(FW_TAG, "flash complete");
         } else {
             ESP_LOGE(FW_TAG, "flash failed: %s", err_str(err));
             led_state_set(LED_STATE_ERROR);   /* error: pulsing red */
             flasher_net_flash_set_state(0, "flash failed");
+            /* The target link is unreliable now (it dropped / re-enumerated
+             * mid-flash).  Close the session so the client's retry — which
+             * wakes ~2 s later, inside our end-of-session window — opens a
+             * fresh session instead of reusing a broken loader. */
+            ESP_LOGI(FW_TAG, "flash: session failed, closing port for retry");
+            esp_loader_deinit(&loader);
+            session_open = false;
         }
     }
 }

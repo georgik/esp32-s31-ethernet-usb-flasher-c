@@ -124,6 +124,20 @@ typedef struct {
 esp_err_t flasher_net_flash_next_job(flasher_net_flash_job_t *job);
 
 /**
+ * @brief Fetch the next queued flash job, with a timeout.
+ *
+ * Like flasher_net_flash_next_job(), but returns ESP_ERR_TIMEOUT (instead of
+ * blocking) if no job arrives within `timeout`.  Used by the flash worker to
+ * detect end-of-session (the job queue going quiet after the last partition).
+ *
+ * @param[out] job   filled with the queued job.
+ * @param[in]  timeout  max time to wait (TickType_t).
+ * @return ESP_OK with `job` populated, ESP_ERR_TIMEOUT if the timeout elapsed,
+ *         ESP_ERR_INVALID_STATE if the queue is uninitialised.
+ */
+esp_err_t flasher_net_flash_next_job_timeout(flasher_net_flash_job_t *job, TickType_t timeout);
+
+/**
  * @brief Look up staged firmware uploaded via `POST /api/v1/flash/upload`.
  *
  * @param[in]  file_id  id returned by the upload handler.

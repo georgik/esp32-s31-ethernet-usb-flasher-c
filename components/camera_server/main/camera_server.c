@@ -1270,4 +1270,41 @@ static esp_err_t httpd_handler_capture(httpd_req_t *r)
     return ret;
 }
 
+/*
+ * Public capture entry point (see camera_server.h).  Shared by the espbrew
+ * snap endpoint: it asks the background task to encode one frame and returns the
+ * result as a base64 JPEG in the caller's buffer.  Returns false if the camera
+ * is not up, the capture timed out, or `out` is too small.
+ */
+bool camera_server_capture_b64(char *out, size_t out_sz, int quality)
+{
+    if (!s_started) {
+        return false;
+    }
+
+    if (quality <= 0) {
+        quality = s_requested_quality;
+    }
+    s_requested_quality = quality;
+
+    /* Ask the background task to encode the next frame, then wait for it.  We
+     * wait on s_capture_done (given by the task only after it actually encodes),
+     * not s_new_frame, so we never wake on a frame we did not encode. */
+    s_capture_requested = true;
+    if (s_capture_done != NULL && xSemaphoreTake(s_capture_done, pdMS_TO_TICKS(3000)) != pdTRUE) {
+        return false;
+    }
+
+    if (s_last_jpeg == NULL || s_last_jpeg_len == 0) {
+        return false;
+    }
+
+    size_t b64_cap = 4 * (s_last_jpeg_len + 2) / 3 + 1;
+    if (b64_cap > out_sz) {
+        return false;   /* caller buffer too small */
+    }
+    size_t b64_len = b64_encode(s_last_jpeg, s_last_jpeg_len, out, b64_cap);
+    return (b64_len != 0);
+}
+
 #endif /* CONFIG_FEA_CAMERA */
