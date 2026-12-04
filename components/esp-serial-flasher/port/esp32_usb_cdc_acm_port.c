@@ -267,6 +267,22 @@ static esp_loader_error_t esp32_usb_port_init(esp_loader_port_t *port)
 {
     esp32_usb_cdc_acm_port_t *p = container_of(port, esp32_usb_cdc_acm_port_t, port);
 
+    /* Reset the deinit/disconnect state left over from a previous
+     * esp_loader_deinit() (or a USB disconnect) so the port can be reopened.
+     *
+     * This is the documented contract of the port ("The port can be reused
+     * after a device disconnect: call esp_loader_init_serial() again to
+     * reopen the device").  _is_deinit / _disconnected were only ever SET by
+     * usb_port_deinit_impl() (on deinit / USB disconnect) and never cleared,
+     * so a second espbrew flash after the end-of-session reset saw the port as
+     * permanently deinit'd: esp_loader_init_serial() opened the device fine
+     * ("target USB address at open = 1") but every op then aborted with
+     * "port not usable (deinit/disconnected)" and connect FAILED — forcing a
+     * power cycle to get a fresh port struct.  Resetting them here makes the
+     * port reusable across flash sessions. */
+    p->_is_deinit      = false;
+    p->_disconnected   = false;
+
     p->_rx_stream_buffer = xStreamBufferCreate(1024, 1);
     if (p->_rx_stream_buffer == NULL) {
         ESP_LOGE(TAG, "Could not create the stream buffer for USB data reception");
