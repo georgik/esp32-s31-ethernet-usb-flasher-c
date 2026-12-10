@@ -5,7 +5,7 @@
  */
 
 /*
- * Onboard status LED for the S31 -> C3 flasher.
+ * Onboard status LED for the espbrew-node.
  *
  * A single WS2812 RGB pixel (on a board-specific GPIO via RMT channel 0,
  * selected at compile time via CONFIG_FEA_CAMERA — see LED_GPIO below) shows the

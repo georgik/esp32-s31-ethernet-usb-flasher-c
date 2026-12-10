@@ -1,10 +1,24 @@
 # Name,   Type, SubType, Offset,  Size, Flags
 #
-# Custom partition table for the ESP32-S31 flasher.  The app image (Ethernet +
-# Wi-Fi + BLE provisioning + esp_http_server relay) grows past the 1500K factory
-# of the built-in "single_app_large" table, so we use a larger single "factory"
-# app partition that still fits comfortably inside the board's 16 MB of SPI
-# flash.  Offsets are computed by the partition-table generator (left blank).
+# Custom partition table for the ESP32-S31 flasher.  OTA-capable layout for the
+# board's OWN firmware update (`espbrew flash --cluster http://<board>/system`,
+# see wiki/s31-system-firmware-update.md):
+#
+#   - `factory` (4M) is a guaranteed recovery baseline — the OTA path never
+#     writes it; if both OTA slots go bad, rollback lands here.
+#   - `ota_0` / `ota_1` (4M each) are the ping-pong field-update slots.
+#   - `otadata` tracks which slot boots + the rollback state.
+#
+# The app image is ~1.2 MB (~1.8 MB for the BLE variant), so 4M slots are
+# comfortable.  Offsets are computed by the partition-table generator (blank).
+# Total used: 0x0 .. 0xC20000 of the 16 MB flash; ~3.9 MB left for storage.
+#
+# NOTE: migrating an existing board to this table is a ONE-TIME esptool/USB
+# operation (you cannot safely rewrite your own partition table over the
+# network).  After that, /system self-updates work.
 nvs,      data, nvs,     ,        0x6000,
 phy_init, data, phy,     ,        0x1000,
-factory,  app,  factory, ,        8M,
+otadata,  data, ota,     ,        0x2000,
+factory,  app,  factory, ,        4M,
+ota_0,    app,  ota_0,   ,        4M,
+ota_1,    app,  ota_1,   ,        4M,

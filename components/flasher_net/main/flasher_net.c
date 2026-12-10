@@ -3,7 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Cluster-comms for the S31 -> C3 flasher.
+ * Cluster-comms for the espbrew-node (network-attached USB host flasher).
  *
  * The standalone flasher is invisible to the espbrew cluster unless it relays
  * its logs out over the board's Gigabit Ethernet.  This component wires up the
@@ -40,6 +40,8 @@
 #include "led_state.h"     /* led_state_set() + LED_STATE_* (transport feedback) */
 #include "framebuffer.h"   /* esp_lcd_screenshot framebuffer collector + PNG */
 #include "camera_server.h" /* on-board camera capture (CONFIG_FEA_CAMERA) */
+#include "device_identity.h" /* runtime device identity (GET/POST /api/v1/devices) */
+#include "esp_app_desc.h"    /* esp_app_get_description(): firmware_version in device JSON */
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -59,6 +61,12 @@ static const char *TAG = "flasher_net";
  * selection task below).  Used, for example, to flip the onboard status LED to
  * "operational". */
 static void (*s_ip_hook)(void) = NULL;
+/* Optional hook answering "is a target board enumerated on the USB host
+ * port?" — registered by the app (main.c) once the USB host stack is up.
+ * Drives the "target_connected" field in the /api/v1/devices JSON so a
+ * disconnected/unpowered target is visible to clients instead of surfacing
+ * as a cryptic flash "init failed". */
+static bool (*s_target_detect_hook)(void) = NULL;
 
 /*
  * True while the provisioning manager is driving the Wi-Fi STA.  While it is
@@ -130,12 +138,14 @@ static esp_err_t httpd_handler_logs(httpd_req_t *r);
 static esp_err_t httpd_handler_c3logs(httpd_req_t *r);
 static esp_err_t httpd_handler_index(httpd_req_t *r);
 static esp_err_t httpd_handler_devices(httpd_req_t *r);
+static esp_err_t httpd_handler_devices_update(httpd_req_t *r);
 static esp_err_t httpd_handler_upload(httpd_req_t *r);
 static esp_err_t httpd_handler_submit(httpd_req_t *r);
 static esp_err_t httpd_handler_progress(httpd_req_t *r);
 static esp_err_t progress_post_handshake_cb(httpd_req_t *r);
 static bool progress_uri_match(const char *reference_uri, const char *uri, size_t len);
 static esp_err_t httpd_handler_snap(httpd_req_t *r);
+static esp_err_t httpd_handler_target_reset(httpd_req_t *r);
 
 /* ─── S31 log ring buffer (served by /logs) ─────────────────────────────── */
 static uint8_t  s_s31_ring[LOG_RING_SIZE];
@@ -199,6 +209,18 @@ static SemaphoreHandle_t s_flash_mutex;
 static flash_status_t    s_flash_status;
 static uint32_t          s_flash_progress;
 static char              s_flash_error[128];
+
+/* ─── target-reset (restart the espbrew-target) state ────────────────────── */
+/*
+ * `POST /api/v1/target/reset` queues a reset job on the same queue the flash
+ * worker drains (the worker is the single owner of the USB host port/loader),
+ * then blocks here until the worker signals completion, so the HTTP caller gets
+ * a synchronous ok/error instead of a fire-and-forget job id.
+ */
+#define RESET_DONE_BIT        (1 << 0)
+#define RESET_RESULT_TIMEOUT_MS 10000
+static EventGroupHandle_t s_reset_group;
+static volatile bool      s_reset_ok;
 
 /* ─── helpers ────────────────────────────────────────────────────────────── */
 
@@ -500,7 +522,7 @@ static esp_err_t httpd_handler_c3logs(httpd_req_t *r)
 {
     char header[128];
     int n = snprintf(header, sizeof(header),
-                     "-- C3 serial (esp32c3) @ %ums --\n\n",
+                     "-- espbrew-target console @ %ums --\n\n",
                      (unsigned int)esp_log_timestamp());
 
     const size_t out_cap = LOG_RING_SIZE + 256;
@@ -528,30 +550,60 @@ static esp_err_t httpd_handler_c3logs(httpd_req_t *r)
 
 static esp_err_t httpd_handler_index(httpd_req_t *r)
 {
-    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("TCPAP_IF");
+    /* Report the first IPv4 we can find, preferring the "real" transports
+     * (Ethernet, then Wi-Fi STA) over the provisioning SoftAP, so the page
+     * shows the address the board is actually reachable on. */
     char ip[64] = "no-ip";
-    if (netif != NULL) {
+    static const char *ifkeys[] = {"ETH_DEF", "sta", "TCPAP_IF"};
+    for (size_t i = 0; i < sizeof(ifkeys) / sizeof(ifkeys[0]); i++) {
+        esp_netif_t *netif = esp_netif_get_handle_from_ifkey(ifkeys[i]);
+        if (netif == NULL) {
+            continue;
+        }
         esp_netif_ip_info_t ip_info;
-        if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) {
+        if (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
             snprintf(ip, sizeof(ip), IPSTR, IP2STR(&ip_info.ip));
+            break;
         }
     }
 
+    /* Target-presence for the status line (same hook /api/v1/devices uses). */
+    bool target_up = (s_target_detect_hook != NULL) && s_target_detect_hook();
+
     const char *html =
-        "<html><head><title>S31 -> C3 flasher</title></head><body>"
-        "<h1>S31 -> C3 flasher</h1>"
-        "<p>Ethernet IP: <strong>%s</strong></p>"
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+        "<title>espbrew-node</title>"
+        "<style>body{font-family:sans-serif;margin:2rem;max-width:40rem}"
+        "button{padding:.5rem 1rem;font-size:1rem;cursor:pointer}"
+        "#reset-result{margin-top:.5rem;font-family:monospace}</style>"
+        "</head><body>"
+        "<h1>espbrew-node</h1>"
+        "<p>Remote ESP32 flasher &mdash; this node hosts an <strong>espbrew-target</strong>.</p>"
+        "<p>Ethernet IP: <strong>%s</strong><br>"
+        "Target: <strong>%s</strong></p>"
+        "<h2>Target</h2>"
+        "<button id=\"reset\" onclick=\"resetTarget()\">Restart target</button>"
+        "<div id=\"reset-result\"></div>"
+        "<h2>Logs</h2>"
         "<ul>"
-        "<li><a href=\"/logs\">/logs</a> &mdash; S31 esp_log progress</li>"
-        "<li><a href=\"/c3logs\">/c3logs</a> &mdash; C3 serial output</li>"
+        "<li><a href=\"/logs\">/logs</a> &mdash; node (esp_log) output</li>"
+        "<li><a href=\"/targetlogs\">/targetlogs</a> &mdash; target console "
+        "(<a href=\"/c3logs\">/c3logs</a> legacy)</li>"
         "</ul>"
+        "<script>"
+        "function resetTarget(){var el=document.getElementById('reset-result');"
+        "el.textContent='restarting...';"
+        "fetch('/api/v1/target/reset',{method:'POST'}).then(function(r){return r.text().then(function(t){"
+        "el.textContent=(r.ok?'OK: ':'ERROR: ')+t;});}).catch(function(e){"
+        "el.textContent='ERROR: '+e;});}"
+        "</script>"
         "</body></html>";
 
-    char *buf = malloc(1024);
+    char *buf = malloc(2048);
     if (buf == NULL) {
         return httpd_resp_send_500(r);
     }
-    snprintf(buf, 1024, html, ip);
+    snprintf(buf, 2048, html, ip, target_up ? "connected" : "not connected");
     httpd_resp_set_type(r, "text/html");
     httpd_resp_sendstr(r, buf);
     free(buf);
@@ -578,9 +630,10 @@ static httpd_handle_t start_flasher_httpd(void)
      * (/session, /prov/scan, /prov/config, /prov/ctrl, version) onto the SAME
      * shared server (see the &s_httpd glue in transport_selection_task). 8 is
      * far too few -> ESP_ERR_HTTPD_HANDLERS_FULL -> prov aborts.  Bump it with
-     * headroom so all three coexist on one port-80 listener.
+     * headroom so all three coexist on one port-80 listener.  The /system
+     * self-update API (system_update.c) adds 5 more; 32 keeps headroom.
      */
-    config.max_uri_handlers = 24;
+    config.max_uri_handlers = 32;
     /* Enable custom URI matching so the /api/v1/flash/{job_id}/progress
      * endpoint (opaque job id) can be matched alongside the exact handlers. */
     config.uri_match_fn = progress_uri_match;
@@ -603,6 +656,10 @@ static httpd_handle_t start_flasher_httpd(void)
     static const httpd_uri_t devices = {
         .uri = "/api/v1/devices", .method = HTTP_GET, .handler = httpd_handler_devices,
     };
+    /* Same URI as the GET handler, but POST updates the runtime identity. */
+    static const httpd_uri_t devices_update = {
+        .uri = "/api/v1/devices", .method = HTTP_POST, .handler = httpd_handler_devices_update,
+    };
     static const httpd_uri_t upload = {
         .uri = "/api/v1/flash/upload", .method = HTTP_POST, .handler = httpd_handler_upload,
     };
@@ -618,14 +675,28 @@ static httpd_handle_t start_flasher_httpd(void)
         .uri = "/api/v1/devices/snap", .method = HTTP_POST,
         .handler = httpd_handler_snap,
     };
+    /* Restart the espbrew-target attached to this espbrew-node. */
+    static const httpd_uri_t target_reset = {
+        .uri = "/api/v1/target/reset", .method = HTTP_POST,
+        .handler = httpd_handler_target_reset,
+    };
+    /* Generic alias for the target-console log stream.  /c3logs is kept for
+     * backward compatibility (espbrew + existing tooling); /targetlogs is the
+     * chip-neutral name.  Both serve the same handler. */
+    static const httpd_uri_t targetlogs = {
+        .uri = "/targetlogs", .method = HTTP_GET, .handler = httpd_handler_c3logs,
+    };
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &index));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &logs));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &c3logs));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &targetlogs));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &devices));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &devices_update));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &upload));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &submit));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &progress));
     ESP_ERROR_CHECK(httpd_register_uri_handler(server, &snap));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &target_reset));
 
     ESP_LOGI(TAG, "HTTP server up on port %d", config.server_port);
     return server;
@@ -684,36 +755,48 @@ static bool uri_exact_match(const char *ref, const char *uri, size_t len)
  * built-in exact matcher cannot match it.  We match that one template here and
  * fall back to exact matching for every other registered URI.
  */
+/* Match `/api/v1/flash/{job_id}/progress` (or the `/system`-prefixed twin used
+ * by the board self-update API) against an incoming URI.  `{job_id}` is an
+ * opaque [0-9a-z_] token. */
+static bool progress_uri_match_typed(const char *uri, size_t len,
+                                     const char *pfx, size_t pfxlen,
+                                     const char *trail, size_t traillen)
+{
+    if (len <= pfxlen + traillen) {
+        return false;   /* need at least one job-id char */
+    }
+    if (strncmp(uri, pfx, pfxlen) != 0) {
+        return false;
+    }
+    if (strncmp(uri + len - traillen, trail, traillen) != 0) {
+        return false;
+    }
+    const size_t joblen = len - pfxlen - traillen;
+    for (size_t i = 0; i < joblen; ++i) {
+        char c = uri[pfxlen + i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool progress_uri_match(const char *reference_uri, const char *uri, size_t len)
 {
+    static const char kTrail[] = "/progress";
     if (strcmp(reference_uri, "/api/v1/flash/*/progress") == 0) {
-        static const char *kPfx  = "/api/v1/flash/";   /* 14 chars */
-        static const char *kTrail = "/progress";       /*  9 chars */
-        const size_t pfxlen  = 14;
-        const size_t traillen = 9;
-        if (len <= pfxlen + traillen) {
-            return false;   /* need at least one job-id char */
-        }
-        if (strncmp(uri, kPfx, pfxlen) != 0) {
-            return false;
-        }
-        if (strncmp(uri + len - traillen, kTrail, traillen) != 0) {
-            return false;
-        }
-        const size_t joblen = len - pfxlen - traillen;
-        for (size_t i = 0; i < joblen; ++i) {
-            char c = uri[pfxlen + i];
-            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_')) {
-                return false;
-            }
-        }
-        return true;
+        return progress_uri_match_typed(uri, len, "/api/v1/flash/", 14,
+                                        kTrail, sizeof(kTrail) - 1);
+    }
+    if (strcmp(reference_uri, "/system/api/v1/flash/*/progress") == 0) {
+        return progress_uri_match_typed(uri, len, "/system/api/v1/flash/", 21,
+                                        kTrail, sizeof(kTrail) - 1);
     }
     return uri_exact_match(reference_uri, uri, len);
 }
 
 /* Read the whole request body into a PSRAM buffer (NUL-terminated). */
-static uint8_t *read_body(httpd_req_t *r, size_t *out_len)
+uint8_t *flasher_net_read_body(httpd_req_t *r, size_t *out_len)
 {
     size_t clen = r->content_len;
     uint8_t *body = malloc(clen + 1);
@@ -751,7 +834,7 @@ static const char *json_after_key(const char *body, const char *key)
     return p;
 }
 
-static void json_get_str(const char *body, const char *key, char *out, size_t out_sz)
+void flasher_net_json_get_str(const char *body, const char *key, char *out, size_t out_sz)
 {
     out[0] = 0;
     const char *p = json_after_key(body, key);
@@ -828,7 +911,7 @@ static void ws_async_send_fn(void *arg)
 
 /* Send a WS TEXT frame over an explicit (handle, fd), from outside the httpd
  * task.  Queued into the httpd task so the transfer runs in its own context. */
-static esp_err_t ws_send_text_fd(httpd_handle_t hd, int fd, const char *json)
+esp_err_t flasher_net_ws_send_text(httpd_handle_t hd, int fd, const char *json)
 {
     ws_async_send_arg_t *a = malloc(sizeof(*a));
     if (a == NULL) {
@@ -850,7 +933,7 @@ static esp_err_t ws_send_text_fd(httpd_handle_t hd, int fd, const char *json)
 }
 
 /* Send a WebSocket CLOSE frame over an explicit (handle, fd). */
-static void ws_close_frame_fd(httpd_handle_t hd, int fd)
+void flasher_net_ws_close(httpd_handle_t hd, int fd)
 {
     ws_async_send_arg_t *a = malloc(sizeof(*a));
     if (a == NULL) {
@@ -865,34 +948,107 @@ static void ws_close_frame_fd(httpd_handle_t hd, int fd)
 
 /* ─── espbrew cluster API: HTTP handlers ────────────────────────────────── */
 
-/* GET /api/v1/devices — advertise the relayed target so the espbrew client can
+/* Render a small fixed set of strings as a comma-joined JSON fragment, e.g.
+ * "\"lab\",\"usb\"" — NO surrounding brackets (the caller's format string
+ * supplies the [ ]).  An empty set yields "".  Writes into the caller-provided
+ * buffer `out` (bounded by out_sz).  Caller-provided rather than a shared
+ * static so a handler can render tags AND aliases independently in one
+ * snprintf (a single static buffer made the two calls clobber each other). */
+static void devices_json_str_array(char set[][DEV_TAG_MAX], int count,
+                                   char *out, size_t out_sz)
+{
+    if (out == NULL || out_sz == 0) {
+        return;
+    }
+    out[0] = 0;
+    size_t o = 0;
+    int n = count < DEV_TAGS_MAX ? count : DEV_TAGS_MAX;
+    for (int i = 0; i < n; ++i) {
+        char elem[DEV_TAG_MAX + 2]; /* "\"value\"" */
+        int en = snprintf(elem, sizeof(elem), "\"%s\"", set[i]);
+        if (en <= 0) {
+            continue;
+        }
+        size_t need = (size_t)en + (i > 0 ? 1 : 0); /* element + optional comma */
+        if (o + need + 1 > out_sz) {
+            break; /* no room for this element (and the NUL) */
+        }
+        if (i > 0) {
+            out[o++] = ',';
+        }
+        memcpy(out + o, elem, (size_t)en);
+        o += (size_t)en;
+        out[o] = 0;
+    }
+}
+
+/*
+ * GET /api/v1/devices — advertise the relayed target so the espbrew client can
  * select it.  The client filters on status=="available" and uses `path` as the
  * selector in the subsequent flash request.
  *
- * The advertised identity (node_id, device_id, chip_type, board_model, vid/pid)
- * comes from Kconfig so each board sets its own values in its sdkconfig — see
- * components/flasher_net/Kconfig.projbuild (ESPBREW_*_DEVICE_*).  The flash
- * relay itself auto-detects the target chip at runtime, so these fields are only
- * for espbrew client-side selection/display, never for the flash path. */
-static esp_err_t httpd_handler_devices(httpd_req_t *r)
+ * The advertised identity (node_id, device_id, chip_type, board_model, vid/pid,
+ * tags, aliases) is the RUNTIME identity from device_identity.c: seeded from the
+ * CONFIG_ESPBREW_* Kconfig defaults at boot, overridable at runtime via
+ * POST /api/v1/devices, and persisted to NVS.  The flash relay itself
+ * auto-detects the target chip at runtime, so these fields are only for espbrew
+ * client-side selection/display, never for the flash path. */
+esp_err_t flasher_net_build_devices_json(char *out, size_t cap)
 {
-    char json[512];
-    int n = snprintf(json, sizeof(json),
+    device_identity_t id;
+    device_identity_get(&id);
+
+    char tags_frag[DEV_TAGS_MAX * (DEV_TAG_MAX + 4)];
+    char alib_frag[DEV_TAGS_MAX * (DEV_TAG_MAX + 4)];
+    devices_json_str_array(id.tags,    id.tag_count,   tags_frag, sizeof(tags_frag));
+    devices_json_str_array(id.aliases, id.alias_count, alib_frag, sizeof(alib_frag));
+
+    /* The running app's version/date (esp_app_desc_t) so espbrew can tell
+     * whether an update is needed and confirm a new one landed. */
+    const esp_app_desc_t *app = esp_app_get_description();
+
+    /* Whether a target board is currently enumerated on the USB host port
+     * (only when the app registered the detect hook — otherwise the field
+     * is omitted, keeping the JSON backward compatible). */
+    char tc_buf[32];
+    const char *tc_frag = "";
+    if (s_target_detect_hook != NULL) {
+        snprintf(tc_buf, sizeof(tc_buf), ",\"target_connected\":%s",
+                 s_target_detect_hook() ? "true" : "false");
+        tc_frag = tc_buf;
+    }
+
+    int n = snprintf(out, cap,
         "[{\"device_id\":\"%s\",\"path\":\"%s\","
         "\"real_path\":\"%s\",\"vid\":\"%s\","
         "\"pid\":\"%s\",\"status\":\"available\","
         "\"connected\":true,\"node_id\":\"%s\","
         "\"chip_type\":\"%s\",\"board_model\":\"%s\","
-        "\"tags\":[],\"aliases\":[],\"reserved_by\":\"\"}]",
-        CONFIG_ESPBREW_DEVICE_ID,
-        CONFIG_ESPBREW_DEVICE_PATH,
-        CONFIG_ESPBREW_DEVICE_PATH,
-        CONFIG_ESPBREW_DEVICE_VID,
-        CONFIG_ESPBREW_DEVICE_PID,
-        CONFIG_ESPBREW_NODE_ID,
-        CONFIG_ESPBREW_DEVICE_CHIP,
-        CONFIG_ESPBREW_DEVICE_BOARD);
-    if (n < 0 || (size_t)n >= sizeof(json)) {
+        "\"tags\":[%s],\"aliases\":[%s],\"reserved_by\":\"\","
+        "\"firmware_version\":\"%s\",\"app_date\":\"%s\"%s}]",
+        id.device_id,
+        id.path,
+        id.path,
+        id.vid,
+        id.pid,
+        id.node_id,
+        id.chip_type,
+        id.board_model,
+        tags_frag,
+        alib_frag,
+        app->version,
+        app->date,
+        tc_frag);
+    if (n < 0 || (size_t)n >= cap) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t httpd_handler_devices(httpd_req_t *r)
+{
+    char json[768];
+    if (flasher_net_build_devices_json(json, sizeof(json)) != ESP_OK) {
         return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR,
                                    "device list too long");
     }
@@ -902,9 +1058,18 @@ static esp_err_t httpd_handler_devices(httpd_req_t *r)
     return ESP_OK;
 }
 
-/* POST /api/v1/flash/upload — stage the multipart 'firmware' part in PSRAM and
- * return {file_id,size}. */
-static esp_err_t httpd_handler_upload(httpd_req_t *r)
+/*
+ * POST /api/v1/devices — update the runtime device identity.  Body is JSON; any
+ * subset of the following fields is accepted and applied:
+ *
+ *   device_id, path, vid, pid, node_id, chip_type, board_model  (JSON strings)
+ *   tags[], aliases[]                                            (JSON arrays)
+ *
+ * A present "tags"/"aliases" array replaces the set wholesale (so "tags":[]
+ * clears them); absent keys leave their field unchanged.  The result is
+ * persisted to NVS so it survives a reboot.  Returns {"ok":true} on success or
+ * a 400/500 error string. */
+static esp_err_t httpd_handler_devices_update(httpd_req_t *r)
 {
     char ctype[256];
     if (httpd_req_get_hdr_value_str(r, "Content-Type", ctype, sizeof(ctype)) != ESP_OK) {
@@ -912,16 +1077,68 @@ static esp_err_t httpd_handler_upload(httpd_req_t *r)
     }
 
     size_t clen = 0;
-    uint8_t *body = read_body(r, &clen);
+    uint8_t *body = flasher_net_read_body(r, &clen);
     if (body == NULL) {
         return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+
+    esp_err_t err = device_identity_update_from_json(body, clen);
+    free(body);
+
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+    if (err != ESP_OK) {
+        char resp[128];
+        int rn = snprintf(resp, sizeof(resp),
+                          "{\"ok\":false,\"error\":\"0x%X\"}", (unsigned)err);
+        httpd_resp_sendstr(r, rn > 0 ? resp : "{\"ok\":false}");
+        return err;
+    }
+
+    device_identity_t id;
+    device_identity_get(&id);
+    char tags_frag[DEV_TAGS_MAX * (DEV_TAG_MAX + 4)];
+    devices_json_str_array(id.tags, id.tag_count, tags_frag, sizeof(tags_frag));
+    char resp[400];
+    int rn = snprintf(resp, sizeof(resp),
+        "{\"ok\":true,\"node_id\":\"%s\",\"chip_type\":\"%s\","
+        "\"board_model\":\"%s\",\"tags\":[%s]}",
+        id.node_id, id.chip_type, id.board_model,
+        tags_frag);
+    httpd_resp_sendstr(r, rn > 0 ? resp : "{\"ok\":true}");
+    return ESP_OK;
+}
+
+/* Stage the multipart 'firmware' part of an upload request in PSRAM.
+ *
+ * Shared by POST /api/v1/flash/upload (target flashing) and
+ * POST /system/api/v1/flash/upload (board self-update) — both stage into the
+ * SAME s_uploads table, so the OTA submit handler can look the image up with
+ * flasher_net_flash_get_upload().
+ *
+ * @return ESP_OK on success (*file_id_out / *size_out filled),
+ *         ESP_ERR_INVALID_ARG on a malformed request,
+ *         ESP_ERR_INVALID_SIZE on a bogus computed size,
+ *         ESP_ERR_NO_MEM  on allocation failure. */
+esp_err_t flasher_net_upload_stage(httpd_req_t *r, char *file_id_out,
+                                   size_t fid_cap, size_t *size_out)
+{
+    char ctype[256];
+    if (httpd_req_get_hdr_value_str(r, "Content-Type", ctype, sizeof(ctype)) != ESP_OK) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    size_t clen = 0;
+    uint8_t *body = flasher_net_read_body(r, &clen);
+    if (body == NULL) {
+        return ESP_ERR_NO_MEM;
     }
 
     /* Extract the multipart boundary from Content-Type. */
     const char *bpos = strstr(ctype, "boundary=");
     if (bpos == NULL) {
         free(body);
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "no boundary");
+        return ESP_ERR_INVALID_ARG;
     }
     bpos += strlen("boundary=");
     char boundary[128];
@@ -938,13 +1155,13 @@ static esp_err_t httpd_handler_upload(httpd_req_t *r)
     const uint8_t *fname = memsearch(body, clen, (const uint8_t *)"filename=", 9);
     if (fname == NULL) {
         free(body);
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "no firmware part");
+        return ESP_ERR_INVALID_ARG;
     }
     const uint8_t *hend = memsearch(fname, clen - (size_t)(fname - body),
                                     (const uint8_t *)"\r\n\r\n", 4);
     if (hend == NULL) {
         free(body);
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "bad multipart headers");
+        return ESP_ERR_INVALID_ARG;
     }
     hend += 4;
 
@@ -952,13 +1169,13 @@ static esp_err_t httpd_handler_upload(httpd_req_t *r)
     int cn = snprintf(closing, sizeof(closing), "--%s--", boundary);
     if (cn <= 0) {
         free(body);
-        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "bad boundary");
+        return ESP_ERR_INVALID_ARG;
     }
     const uint8_t *cpos = memsearch(hend, clen - (size_t)(hend - body),
                                     (const uint8_t *)closing, (size_t)cn);
     if (cpos == NULL) {
         free(body);
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "unterminated multipart");
+        return ESP_ERR_INVALID_ARG;
     }
     size_t end = (size_t)(cpos - body);
     if (end >= 2 && body[end - 2] == '\r' && body[end - 1] == '\n') {
@@ -975,7 +1192,7 @@ static esp_err_t httpd_handler_upload(httpd_req_t *r)
 
     free(body);
     if (fw_size == 0) {
-        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "empty firmware");
+        return ESP_ERR_INVALID_ARG;
     }
 
     /* Sanity guard: a staged size larger than the request body (or larger than
@@ -984,7 +1201,7 @@ static esp_err_t httpd_handler_upload(httpd_req_t *r)
     if (fw_size > clen || fw_size > esp_psram_get_size()) {
         ESP_LOGE(TAG, "upload: bogus fw_size=%u (clen=%u psram=%u)",
                  (unsigned)fw_size, (unsigned)clen, (unsigned)esp_psram_get_size());
-        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "bad firmware size");
+        return ESP_ERR_INVALID_SIZE;
     }
 
     ESP_LOGI(TAG, "upload: clen=%u fw_size=%u free_heap=%u psram_size=%u",
@@ -998,7 +1215,7 @@ static esp_err_t httpd_handler_upload(httpd_req_t *r)
         ESP_LOGE(TAG, "staging malloc(%u) FAILED: free_heap=%u free_psram=%u",
                  (unsigned)fw_size, (unsigned)esp_get_free_heap_size(),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "out of PSRAM");
+        return ESP_ERR_NO_MEM;
     }
     memcpy(data, hend, fw_size);
 
@@ -1006,15 +1223,47 @@ static esp_err_t httpd_handler_upload(httpd_req_t *r)
     snprintf(file_id, sizeof(file_id), "%08x", (unsigned)(s_job_counter++));
 
     if (xSemaphoreTake(s_upload_mutex, portMAX_DELAY) == pdTRUE) {
-        if (s_upload_count < MAX_UPLOADS) {
-            upload_t *u = &s_uploads[s_upload_count++];
-            snprintf(u->file_id, sizeof(u->file_id), "%s", file_id);
-            u->data = data;
-            u->size = fw_size;
-        } else {
-            free(data);   /* table full; drop the extra image */
+        if (s_upload_count >= MAX_UPLOADS) {
+            /* Table full: evict the OLDEST staged image to make room instead of
+             * dropping the new one.  Dropping used to surface as "unknown file_id"
+             * on submit (the returned file_id was never stored), which broke
+             * multi-image /system updates once the 8 slots filled up.  Staged
+             * images are consumed in upload order, so the oldest is the safest to
+             * evict. */
+            if (s_uploads[0].data != NULL) {
+                free(s_uploads[0].data);
+            }
+            for (uint8_t i = 1; i < s_upload_count; i++) {
+                s_uploads[i - 1] = s_uploads[i];
+            }
+            s_upload_count--;
         }
+        upload_t *u = &s_uploads[s_upload_count++];
+        snprintf(u->file_id, sizeof(u->file_id), "%s", file_id);
+        u->data = data;
+        u->size = fw_size;
         xSemaphoreGive(s_upload_mutex);
+    }
+
+    snprintf(file_id_out, fid_cap, "%s", file_id);
+    if (size_out != NULL) {
+        *size_out = fw_size;
+    }
+    return ESP_OK;
+}
+
+/* POST /api/v1/flash/upload — stage the multipart 'firmware' part in PSRAM and
+ * return {file_id,size}. */
+static esp_err_t httpd_handler_upload(httpd_req_t *r)
+{
+    char file_id[JOB_ID_LEN];
+    size_t fw_size = 0;
+    esp_err_t err = flasher_net_upload_stage(r, file_id, sizeof(file_id), &fw_size);
+    if (err == ESP_ERR_INVALID_ARG) {
+        return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "bad multipart upload");
+    }
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "upload staging failed");
     }
 
     char resp[160];
@@ -1033,15 +1282,15 @@ static esp_err_t httpd_handler_upload(httpd_req_t *r)
 static esp_err_t httpd_handler_submit(httpd_req_t *r)
 {
     size_t clen = 0;
-    uint8_t *body = read_body(r, &clen);
+    uint8_t *body = flasher_net_read_body(r, &clen);
     if (body == NULL) {
         return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
 
     char file_id[JOB_ID_LEN];
     char device_path[128];
-    json_get_str((const char *)body, "file_id", file_id, sizeof(file_id));
-    json_get_str((const char *)body, "device_path", device_path, sizeof(device_path));
+    flasher_net_json_get_str((const char *)body, "file_id", file_id, sizeof(file_id));
+    flasher_net_json_get_str((const char *)body, "device_path", device_path, sizeof(device_path));
     uint32_t offset = json_get_u32((const char *)body, "offset", 0);
     bool erase = json_get_bool((const char *)body, "erase", false);
     free(body);
@@ -1056,7 +1305,7 @@ static esp_err_t httpd_handler_submit(httpd_req_t *r)
     job.offset = offset;
     job.erase = erase;
     snprintf(job.device_path, sizeof(job.device_path),
-             "%s", device_path[0] ? device_path : CONFIG_ESPBREW_DEVICE_PATH);
+             "%s", device_path[0] ? device_path : device_identity_path());
 
     if (xQueueSend(s_job_queue, &job, pdMS_TO_TICKS(10000)) != pdTRUE) {
         httpd_resp_set_status(r, "503 Service Unavailable");
@@ -1080,6 +1329,81 @@ static esp_err_t httpd_handler_submit(httpd_req_t *r)
         return ESP_OK;
     }
     return httpd_resp_send_500(r);
+}
+
+/*
+ * POST /api/v1/target/reset — hardware-reset (restart) the espbrew-target board
+ * attached to this espbrew-node's USB host port.
+ *
+ * Queues a reset job on the flash job queue (the flash worker is the single
+ * owner of the USB host port/loader, so the reset is serialised with any flash)
+ * and then blocks until the worker signals the result, returning a synchronous
+ * ok/error.  Rejected with 409 while a flash job is in progress.
+ */
+static esp_err_t httpd_handler_target_reset(httpd_req_t *r)
+{
+    (void)r;
+
+    if (flasher_net_flash_busy()) {
+        httpd_resp_set_status(r, "409 Conflict");
+        httpd_resp_set_type(r, "application/json");
+        httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+        httpd_resp_sendstr(r, "{\"error\":\"target flash job in progress\"}");
+        return ESP_FAIL;
+    }
+    if (s_reset_group == NULL) {
+        return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "reset not ready");
+    }
+
+    /* Clear any stale completion bit from a previous reset before queueing. */
+    xEventGroupClearBits(s_reset_group, RESET_DONE_BIT);
+
+    flasher_net_flash_job_t job;
+    memset(&job, 0, sizeof(job));
+    job.reset_target = true;
+    snprintf(job.device_path, sizeof(job.device_path), "%s", device_identity_path());
+
+    if (xQueueSend(s_job_queue, &job, pdMS_TO_TICKS(10000)) != pdTRUE) {
+        httpd_resp_set_status(r, "503 Service Unavailable");
+        httpd_resp_set_type(r, "application/json");
+        httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+        httpd_resp_sendstr(r, "{\"error\":\"queue full\"}");
+        return ESP_FAIL;
+    }
+
+    /* Wait for the flash worker to finish the reset. */
+    EventBits_t bits = xEventGroupWaitBits(s_reset_group, RESET_DONE_BIT,
+                                           pdTRUE, pdFALSE,
+                                           pdMS_TO_TICKS(RESET_RESULT_TIMEOUT_MS));
+    if ((bits & RESET_DONE_BIT) == 0) {
+        httpd_resp_set_status(r, "504 Gateway Timeout");
+        httpd_resp_set_type(r, "application/json");
+        httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+        httpd_resp_sendstr(r, "{\"error\":\"target reset timed out\"}");
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(r, "application/json");
+    httpd_resp_set_hdr(r, "Access-Control-Allow-Origin", "*");
+    if (s_reset_ok) {
+        httpd_resp_sendstr(r, "{\"status\":\"ok\",\"message\":\"target reset\"}");
+        return ESP_OK;
+    }
+    httpd_resp_set_status(r, "500 Internal Server Error");
+    httpd_resp_sendstr(r, "{\"error\":\"target reset failed (no target connected?)\"}");
+    return ESP_FAIL;
+}
+
+/*
+ * Signal target-reset completion from the flash worker (see flasher_net.h).
+ * Stores the result, then raises the bit the HTTP handler is waiting on.
+ */
+void flasher_net_reset_done(bool ok)
+{
+    s_reset_ok = ok;
+    if (s_reset_group != NULL) {
+        xEventGroupSetBits(s_reset_group, RESET_DONE_BIT);
+    }
 }
 
 /*
@@ -1129,7 +1453,7 @@ static void progress_stream_task(void *arg)
     n = snprintf(msg, sizeof(msg),
                  "{\"type\":\"init\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"connecting\"}",
                  a->job_id);
-    if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) {
+    if (n > 0 && flasher_net_ws_send_text(a->hd, a->fd, msg) != ESP_OK) {
         free(a);
         vTaskDelete(NULL);
     }
@@ -1152,10 +1476,10 @@ static void progress_stream_task(void *arg)
             n = snprintf(msg, sizeof(msg),
                          "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":100,\"status\":\"completed\"}",
                          a->job_id);
-            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) {
+            if (n > 0 && flasher_net_ws_send_text(a->hd, a->fd, msg) != ESP_OK) {
                 ESP_LOGV(TAG, "progress: failed to send complete message");
             }
-            ws_close_frame_fd(a->hd, a->fd);
+            flasher_net_ws_close(a->hd, a->fd);
             /* Tear the session down from the httpd task's context so it never
              * blocks reading another frame once we've signalled completion.
              * Without this the client's raw TCP close (gorilla's Conn.Close()
@@ -1169,10 +1493,10 @@ static void progress_stream_task(void *arg)
             n = snprintf(msg, sizeof(msg),
                          "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"%s\"}",
                          a->job_id, err);
-            if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) {
+            if (n > 0 && flasher_net_ws_send_text(a->hd, a->fd, msg) != ESP_OK) {
                 ESP_LOGV(TAG, "progress: failed to send failed message");
             }
-            ws_close_frame_fd(a->hd, a->fd);
+            flasher_net_ws_close(a->hd, a->fd);
             (void)httpd_sess_trigger_close(a->hd, a->fd);
             closed = 1;
             break;
@@ -1183,15 +1507,15 @@ static void progress_stream_task(void *arg)
         n = snprintf(msg, sizeof(msg),
                      "{\"type\":\"progress\",\"job_id\":\"%s\",\"progress\":%u,\"status\":\"%s\"}",
                      a->job_id, (unsigned)prog, status_str);
-        if (n > 0 && ws_send_text_fd(a->hd, a->fd, msg) != ESP_OK) { break; }
+        if (n > 0 && flasher_net_ws_send_text(a->hd, a->fd, msg) != ESP_OK) { break; }
     }
 
     if (!closed) {   /* safety cap reached with no terminal state */
         n = snprintf(msg, sizeof(msg),
                      "{\"type\":\"complete\",\"job_id\":\"%s\",\"progress\":0,\"status\":\"failed\",\"error\":\"timed out\"}",
                      a->job_id);
-        if (n > 0) ws_send_text_fd(a->hd, a->fd, msg);
-        ws_close_frame_fd(a->hd, a->fd);
+        if (n > 0) flasher_net_ws_send_text(a->hd, a->fd, msg);
+        flasher_net_ws_close(a->hd, a->fd);
         (void)httpd_sess_trigger_close(a->hd, a->fd);
     }
 
@@ -1627,7 +1951,7 @@ static void snap_task(void *arg)
         snap_json_str(st, ts, strlen(ts));
     }
     snap_append(st, ",\"duration_ms\":%llu", (unsigned long long)dur_ms);
-    snap_append(st, ",\"device_path\":\"%s\"", CONFIG_ESPBREW_DEVICE_PATH);
+    snap_append(st, ",\"device_path\":\"%s\"", device_identity_path());
     snap_append(st, ",\"flash_enabled\":false");
     snap_append(st, ",\"flash_skipped\":%s",
                 s_snap_skip_flash ? "true" : "false");
@@ -1699,7 +2023,7 @@ static void snap_task(void *arg)
 static esp_err_t httpd_handler_snap(httpd_req_t *r)
 {
     size_t clen = 0;
-    uint8_t *body = read_body(r, &clen);
+    uint8_t *body = flasher_net_read_body(r, &clen);
     if (body == NULL) {
         return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR,
                                    "out of memory");
@@ -1714,7 +2038,7 @@ static esp_err_t httpd_handler_snap(httpd_req_t *r)
     s_snap_skip_monitor   = json_get_bool((const char *)body, "skip_monitor", false);
     s_snap_framebuffer    = json_get_bool((const char *)body, "framebuffer", false);
     s_snap_skip_flash     = json_get_bool((const char *)body, "skip_flash", true);
-    json_get_str((const char *)body, "camera_id", s_snap_camera_id,
+    flasher_net_json_get_str((const char *)body, "camera_id", s_snap_camera_id,
                  sizeof(s_snap_camera_id));
 
     uint64_t wait_ms = (uint64_t)s_snap_duration * 1000 + 15000;
@@ -1818,6 +2142,21 @@ void flasher_net_flash_complete(void)
     }
 }
 
+bool flasher_net_flash_busy(void)
+{
+    if (s_flash_mutex == NULL) {
+        return false;
+    }
+    bool busy;
+    if (xSemaphoreTake(s_flash_mutex, portMAX_DELAY) == pdTRUE) {
+        busy = (s_flash_status == FS_CONNECTING || s_flash_status == FS_RUNNING);
+        xSemaphoreGive(s_flash_mutex);
+    } else {
+        busy = false;
+    }
+    return busy;
+}
+
 const uint8_t *flasher_net_flash_get_upload(const char *file_id, size_t *size)
 {
     if (file_id == NULL || size == NULL) {
@@ -1901,6 +2240,11 @@ void flasher_net_c3log_set_capture_hook(void (*hook)(const uint8_t *data, size_t
  * onboard status LED to "operational".  The variable itself is declared up top
  * (see TAG) so the ETH event handler can reference it.
  */
+void flasher_net_register_target_detect_hook(bool (*hook)(void))
+{
+    s_target_detect_hook = hook;
+}
+
 void flasher_net_register_ip_hook(void (*hook)(void))
 {
     s_ip_hook = hook;
@@ -2115,6 +2459,12 @@ static void transport_selection_task(void *arg)
 
 esp_err_t flasher_net_init(void)
 {
+    /* Runtime device identity: seed from Kconfig defaults + NVS overlay, before
+     * the HTTP server serves /api/v1/devices.  NVS is initialised in app_main
+     * before this call, so the NVS-backed overlay loads cleanly. */
+    ESP_LOGI(TAG, "diag: loading device identity");
+    ESP_ERROR_CHECK(device_identity_init());
+
     /* Ring-buffer locks. */
     ESP_LOGI(TAG, "diag: creating log mutexes");
     s_s31_mutex = xSemaphoreCreateMutex();
@@ -2140,6 +2490,13 @@ esp_err_t flasher_net_init(void)
     }
     s_upload_count = 0;
     s_job_counter = 0;
+
+    /* Target-reset completion signalling (POST /api/v1/target/reset). */
+    s_reset_group = xEventGroupCreate();
+    if (s_reset_group == NULL) {
+        ESP_LOGE(TAG, "failed to create reset event group");
+        return ESP_FAIL;
+    }
     s_flash_status = FS_IDLE;
     s_flash_progress = 0;
     s_flash_error[0] = 0;

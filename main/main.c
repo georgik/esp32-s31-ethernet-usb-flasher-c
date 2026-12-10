@@ -5,7 +5,9 @@
  */
 
 /*
- * S31 -> C3 USB flasher (ESP-IDF / C).
+ * espbrew-node (ESP-IDF / C) — network-attached USB host that flashes/monitors
+ * any ESP32 espbrew-target.  (Formerly branded "S31 -> C3 flasher"; the node
+ * is chip-agnostic, so the generic espbrew-node name is used throughout.)
  *
  * Port of the S31 flasher that previously lived in Rust
  * (spi-slave/src/flasher.rs + usb_monitor.rs).  It reuses the official
@@ -13,10 +15,10 @@
  * esp32_usb_cdc_acm port for the USB CDC-ACM *host* side, exactly like
  * esp-serial-flasher's own esp32_usb_cdc_acm_example.
  *
- * Purpose: gain visibility into the S31 -> C3 flashing path.  If this C
- * reference implementation flashes the C3 successfully while the Rust port
+ * Purpose: gain visibility into the node -> target flashing path.  If this C
+ * reference implementation flashes the target successfully while the Rust port
  * hangs, the bug is in the Rust port; if it hangs in the same place, the
- * bug is in the S31 USB host transport.
+ * bug is in the node's USB host transport.
  *
  * The C3 is reset into download mode automatically by esp_loader_connect()
  * through the port's enter_bootloader() op (DTR/RTS sequence), mirroring the
@@ -42,6 +44,7 @@
 #include "usb/cdc_acm_host.h"
 
 #include "flasher_net.h"
+#include "system_update.h"  /* /system self firmware update (OTA) API */
 
 #include "led_state.h"   /* onboard WS2812 status LED (GPIO60) */
 
@@ -74,6 +77,24 @@ static const char *FW_TAG = "fw";
 static void dhcp_ready(void)
 {
     led_state_set(LED_STATE_OPERATIONAL);
+}
+
+/*
+ * Target-presence detection for the /api/v1/devices "target_connected" field.
+ * Uses the public USB-host device address list: >0 enumerated devices means a
+ * target board is plugged into the S31's USB host port (regardless of whether
+ * it is running firmware or sitting in download-mode ROM).  0 devices (or a
+ * failed query) means no target — e.g. the USB cable is unplugged.
+ */
+static bool target_detect_hook(void)
+{
+    uint8_t addrs[8];
+    int num = 0;
+    if (usb_host_device_addr_list_fill((int)(sizeof(addrs) / sizeof(addrs[0])),
+                                       addrs, &num) != ESP_OK) {
+        return false;
+    }
+    return num > 0;
 }
 
 /*
@@ -342,6 +363,46 @@ static void flash_worker(void *arg)
             continue;
         }
 
+        /* Target-reset request (POST /api/v1/target/reset): hardware-reset the
+         * espbrew-target instead of flashing.  Handled here — not in a separate
+         * task — because this worker is the single owner of the USB host
+         * port/loader, so the reset is serialised with any flash. */
+        if (job.reset_target) {
+            bool ok = true;
+            if (session_open) {
+                /* A flash session is already open: reset out of it and close. */
+                esp_loader_reset_target(&loader);
+                led_state_reboot_flash();
+                vTaskDelay(pdMS_TO_TICKS(500));
+                esp_loader_deinit(&loader);
+                session_open = false;
+            } else {
+                uint8_t addrs[8];
+                int num = 0;
+                if (usb_host_device_addr_list_fill((int)(sizeof(addrs) / sizeof(addrs[0])),
+                                                   addrs, &num) != ESP_OK || num <= 0) {
+                    ESP_LOGE(FW_TAG, "reset: no target enumerated (cable unplugged?)");
+                    ok = false;
+                } else {
+                    esp_loader_error_t err = esp_loader_init_serial(&loader, &port.port);
+                    if (err != ESP_LOADER_SUCCESS) {
+                        ESP_LOGE(FW_TAG, "reset: init_serial failed: %s", err_str(err));
+                        ok = false;
+                    } else {
+                        esp_loader_reset_target(&loader);
+                        led_state_reboot_flash();
+                        /* Let the target reboot + re-enumerate before deinit
+                         * (mirrors the end-of-session teardown above). */
+                        vTaskDelay(pdMS_TO_TICKS(500));
+                        esp_loader_deinit(&loader);
+                    }
+                }
+            }
+            ESP_LOGI(FW_TAG, "reset: target %s", ok ? "reset" : "reset FAILED");
+            flasher_net_reset_done(ok);
+            continue;
+        }
+
         ESP_LOGI(FW_TAG, "job %s: file_id=%s offset=0x%08x erase=%d",
                  "processing", job.file_id, job.offset, (int)job.erase);
 
@@ -349,6 +410,19 @@ static void flash_worker(void *arg)
          * so the target is in download mode.  Subsequent partitions reuse the
          * same connected loader (no reset between them). */
         if (!session_open) {
+            /* Pre-check: is a target actually enumerated on the USB host port?
+             * Without this, an unplugged/unpowered target surfaces as a cryptic
+             * "init failed" from the port-open path (all three bridge probes
+             * fail).  Report the real cause instead. */
+            uint8_t addrs[8];
+            int num = 0;
+            if (usb_host_device_addr_list_fill((int)(sizeof(addrs) / sizeof(addrs[0])),
+                                               addrs, &num) != ESP_OK || num <= 0) {
+                ESP_LOGE(FW_TAG, "no target enumerated on the USB host port "
+                                 "(cable unplugged or target unpowered?)");
+                flasher_net_flash_set_state(0, "no target connected (check USB cable)");
+                continue;
+            }
             esp_loader_error_t err = esp_loader_init_serial(&loader, &port.port);
             if (err != ESP_LOADER_SUCCESS) {
                 ESP_LOGE(FW_TAG, "init_serial failed: %s", err_str(err));
@@ -399,7 +473,7 @@ static void flash_worker(void *arg)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== S31 -> C3 USB flasher (esp-serial-flasher C port) ===");
+    ESP_LOGI(TAG, "=== espbrew-node (esp-serial-flasher C port) ===");
 
     /* NVS first: the Wi-Fi provisioning manager stores credentials there, so it
      * must be initialised before flasher_net_init() brings up the manager. */
@@ -414,6 +488,11 @@ void app_main(void)
      * before flasher_net_init() so the transport-selection task can call it. */
     flasher_net_register_ip_hook(dhcp_ready);
 
+    /* Target-presence detection: lets /api/v1/devices report
+     * "target_connected" so a disconnected/unpowered target board is visible
+     * to espbrew instead of surfacing as a cryptic flash "init failed". */
+    flasher_net_register_target_detect_hook(target_detect_hook);
+
     /* Bring up cluster-comms: Ethernet + Wi-Fi + SoftAP provisioning, then start
      * the transport-selection task.  The esp_http_server relay (/logs, /c3logs,
      * and the espbrew flash API) is started by that task once a transport is up,
@@ -421,6 +500,12 @@ void app_main(void)
      * from the cluster regardless of transport. */
     ESP_LOGI(TAG, "initialising cluster-comms (Ethernet + Wi-Fi + HTTP relay)");
     ESP_ERROR_CHECK(flasher_net_init());
+
+    /* Board self firmware update: register the /system-prefixed espbrew API
+     * (OTA path) on the server flasher_net_init() just started.  Non-fatal:
+     * the relay keeps working even if registration fails. */
+    ESP_LOGI(TAG, "initialising /system self-update API");
+    ESP_ERROR_CHECK_WITHOUT_ABORT(system_update_init());
 
 #if CONFIG_FEA_CAMERA
     /* On-board DVP camera (ESP32-S31 Korvo-1 only, gated by CONFIG_FEA_CAMERA).

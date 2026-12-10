@@ -1307,4 +1307,22 @@ bool camera_server_capture_b64(char *out, size_t out_sz, int quality)
     return (b64_len != 0);
 }
 
+#else /* !CONFIG_FEA_CAMERA */
+
+/*
+ * Coreboard (Ethernet, no DVP camera): stub so the flasher_net snap path
+ * (POST /api/v1/devices/snap) links without the camera stack.  Always reports
+ * "no camera" — the snap endpoint degrades gracefully.
+ */
+#include <stdbool.h>
+#include <stddef.h>
+
+bool camera_server_capture_b64(char *out, size_t out_sz, int quality)
+{
+    (void)out;
+    (void)out_sz;
+    (void)quality;
+    return false;
+}
+
 #endif /* CONFIG_FEA_CAMERA */
