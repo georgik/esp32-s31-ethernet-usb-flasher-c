@@ -1,0 +1,130 @@
+name: Build espbrew-node (ESP32-S31) + deploy Launchpad page
+
+# Builds the espbrew-node firmware for the ESP32-S31 coreboard, generates the
+# flashable images, and publishes them — plus a Minimal Launchpad flash
+# config — to GitHub Pages, so anyone with a board can flash it from the
+# browser (Web Serial) via Espressif's ESP Launchpad:
+#
+#   https://espressif.github.io/esp-launchpad/minimal-launchpad/?flashConfigURL=https://georgik.github.io/esp32-s31-ethernet-usb-flasher-c/espbrew-node-flash.toml
+#
+# Image layout (matches partitions.csv — OTA-capable table):
+#   0x02000  bootloader           (S31 boots from 0x2000, NOT 0x0)
+#   0x08000  partition table      (factory app @ 0x20000)
+#   0x10000  ota_data_initial     (otadata: boots the factory app on a fresh board)
+#   0x20000  app (factory)        (espbrew-node firmware)
+#
+# The merged image (esptool merge-bin) carries bootloader + partition table +
+# otadata + app at their offsets and is published as a single-file recovery
+# image (flash it at 0x0).
+#
+# BOARD VARIANTS: this workflow currently builds the COREBOARD variant
+# (Gigabit Ethernet, sdkconfig.coreboard).  The Korvo variant
+# (Wi-Fi + camera, sdkconfig.korvo) can be added later by duplicating the
+# build step with -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.korvo"
+# and a separate build dir + image subdirectory; the Launchpad TOML supports
+# multiple apps, so both variants can share one flash config.
+#
+# PREREQUISITES: enable GitHub Pages for the repo with source = "GitHub
+# Actions" once.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - "main/**"
+      - "components/**"
+      - "CMakeLists.txt"
+      - "partitions.csv"
+      - "sdkconfig*"
+      - "pages/**"
+      - ".github/workflows/deploy-s31-launchpad.yml"
+  workflow_dispatch:
+
+# Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Allow one concurrent deployment; never cancel an in-progress Pages deploy.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  # esp32s31 target support lives on esp-idf master (v6.3-dev). Pin to a tag
+  # or commit here once a release branch carries the target.
+  IDF_REF: master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      # The toolchain download (~/.espressif) is the slow part of a cold
+      # run; the IDF checkout itself is small (depth 1).
+      - name: Cache ESP toolchain
+        uses: actions/cache@v5
+        with:
+          path: ~/.espressif
+          key: esp-toolchain-${{ runner.os }}-${{ env.IDF_REF }}
+
+      - name: Install ESP-IDF
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$IDF_REF" https://github.com/espressif/esp-idf.git "$HOME/esp-idf"
+          "$HOME/esp-idf/install.sh" esp32s31
+
+      - name: Build firmware (coreboard)
+        run: |
+          set -euo pipefail
+          . "$HOME/esp-idf/export.sh"
+          # SDKCONFIG is pinned inside the build dir so the generated
+          # sdkconfig can never shadow SDKCONFIG_DEFAULTS (kconfig policy
+          # is "use sdkconfig" when one exists in the project dir).
+          idf.py -B build-coreboard \
+            -DSDKCONFIG="$PWD/build-coreboard/sdkconfig" \
+            -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.coreboard" \
+            build
+
+      - name: Generate flash images
+        run: |
+          set -euo pipefail
+          . "$HOME/esp-idf/export.sh"
+          mkdir -p site/images
+          cp build-coreboard/bootloader/bootloader.bin        site/images/bootloader.bin
+          cp build-coreboard/partition_table/partition-table.bin site/images/partition-table.bin
+          cp build-coreboard/ota_data_initial.bin             site/images/ota_data_initial.bin
+          cp build-coreboard/s31_c3_flasher.bin               site/images/app.bin
+          # Single-file recovery image (flash at 0x0).
+          python -m esptool --chip esp32s31 merge-bin \
+            -o site/images/espbrew-node-merged.bin \
+            --flash-mode dio --flash-size 16MB \
+            0x2000  site/images/bootloader.bin \
+            0x8000  site/images/partition-table.bin \
+            0x10000 site/images/ota_data_initial.bin \
+            0x20000 site/images/app.bin
+          (cd site/images && sha256sum *.bin > SHA256SUMS)
+          ls -la site/images/
+
+      - name: Assemble Pages site
+        run: |
+          set -euo pipefail
+          mkdir -p site
+          cp pages/index.html pages/espbrew-node-flash.toml pages/flash-readme.md site/
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

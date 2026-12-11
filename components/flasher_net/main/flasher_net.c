@@ -10,12 +10,13 @@
  * S31 coreboard Ethernet (RGMII EMAC + Generic PHY + DHCP) and serves the
  * flasher's progress over an embedded esp_http_server:
  *
- *   /        index + link / IP status
- *   /logs    the S31's own esp_log output, captured via esp_log_set_vprintf
- *   /c3logs  the C3's serial output, relayed over the USB CDC-ACM link
+ *   /             index + links / IP status
+ *   /logs         the node's own esp_log output, captured via esp_log_set_vprintf
+ *   /c3logs       the target's serial console, relayed over the USB CDC-ACM link
+ *   /targetlogs   chip-neutral alias of /c3logs
  *
- * This is what lets an operator watch the esp-serial-flasher C path
- * (connect -> SYNC -> flash) from the cluster while it runs on real S31 HW.
+ * This is what lets an operator watch the esp-serial-flasher path
+ * (connect -> SYNC -> flash) from the cluster while it runs on real HW.
  */
 
 #include <stdio.h>
@@ -153,7 +154,7 @@ static size_t   s_s31_head;
 static size_t   s_s31_count;
 static SemaphoreHandle_t s_s31_mutex;
 
-/* ─── C3 serial ring buffer (served by /c3logs) ──────────────────────────── */
+/* ─── Target serial ring buffer (served by /c3logs) ──────────────────────── */
 static uint8_t  s_c3_ring[LOG_RING_SIZE];
 static size_t   s_c3_head;
 static size_t   s_c3_count;
@@ -163,9 +164,7 @@ static SemaphoreHandle_t s_c3_mutex;
 /*
  * The espbrew Go client drives the flasher over Ethernet: it lists devices,
  * uploads a firmware image (multipart), submits a flash job, then streams
- * progress over a WebSocket.  This section implements that API so the C port
- * is a second, independent reference implementation next to the Rust
- * `spi-slave` cluster node.
+ * progress over a WebSocket.  This section implements that API on the board.
  *
  *   GET  /api/v1/devices            -> JSON device list
  *   POST /api/v1/flash/upload       -> stage firmware in PSRAM, {file_id,size}
@@ -173,7 +172,7 @@ static SemaphoreHandle_t s_c3_mutex;
  *   GET  /api/v1/flash/{job_id}/progress -> WebSocket progress stream
  *
  * The actual flashing runs in an application flash-worker task that pulls jobs
- * off `s_job_queue`, flashes the staged firmware onto the C3 over USB, and
+ * off `s_job_queue`, flashes the staged firmware onto the target over USB, and
  * reports progress through the flash state below.
  */
 
@@ -270,8 +269,6 @@ static int log_vprintf(const char *fmt, va_list args)
 #if defined(CONFIG_FEA_TRANSPORT_ETH)
 static esp_err_t eth_init(esp_eth_handle_t *eth_handle_out)
 {
-    ESP_LOGI(TAG, "diag: eth_init entry (RGMII)");
-
     eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
     phy_config.reset_gpio_num = ETH_PHY_RST_GPIO;
@@ -299,14 +296,12 @@ static esp_err_t eth_init(esp_eth_handle_t *eth_handle_out)
     esp32_emac_config.emac_dataif_gpio.rgmii.rxd3_num = ETH_RXD3_GPIO;
 
     esp_eth_mac_t *mac = esp_eth_mac_new_esp32(&esp32_emac_config, &mac_config);
-    ESP_LOGI(TAG, "diag: mac_new -> %p", (void*)mac);
     if (mac == NULL) {
         ESP_LOGE(TAG, "create MAC instance failed");
         return ESP_FAIL;
     }
 
     esp_eth_phy_t *phy = esp_eth_phy_new_generic(&phy_config);
-    ESP_LOGI(TAG, "diag: phy_new -> %p", (void*)phy);
     if (phy == NULL) {
         ESP_LOGE(TAG, "create PHY instance failed");
         mac->del(mac);
@@ -314,9 +309,7 @@ static esp_err_t eth_init(esp_eth_handle_t *eth_handle_out)
     }
 
     esp_eth_config_t config = ETH_DEFAULT_CONFIG(mac, phy);
-    ESP_LOGI(TAG, "diag: esp_eth_driver_install");
     esp_err_t ret = esp_eth_driver_install(&config, eth_handle_out);
-    ESP_LOGI(TAG, "diag: esp_eth_driver_install ret=%d", (int)ret);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "eth driver install failed");
         mac->del(mac);
@@ -617,7 +610,7 @@ static esp_err_t httpd_handler_index(httpd_req_t *r)
  * interfaces) at install time, so it serves the espbrew REST API regardless of
  * which transport later wins.  (Deferring the start until a transport had an IP
  * crashed: httpd_server_init: error in listen, errno 112 = EHOSTDOWN, because
- * listen() on a freshly-joined Wi-Fi STA netif fails.  See the wiki.)
+ * listen() on a freshly-joined Wi-Fi STA netif fails.)
  */
 static httpd_handle_t start_flasher_httpd(void)
 {
@@ -1224,12 +1217,9 @@ esp_err_t flasher_net_upload_stage(httpd_req_t *r, char *file_id_out,
 
     if (xSemaphoreTake(s_upload_mutex, portMAX_DELAY) == pdTRUE) {
         if (s_upload_count >= MAX_UPLOADS) {
-            /* Table full: evict the OLDEST staged image to make room instead of
-             * dropping the new one.  Dropping used to surface as "unknown file_id"
-             * on submit (the returned file_id was never stored), which broke
-             * multi-image /system updates once the 8 slots filled up.  Staged
-             * images are consumed in upload order, so the oldest is the safest to
-             * evict. */
+            /* Table full: evict the OLDEST staged image to make room for the
+             * new one.  Staged images are consumed in upload order, so the
+             * oldest is the safest to evict. */
             if (s_uploads[0].data != NULL) {
                 free(s_uploads[0].data);
             }
@@ -1787,7 +1777,7 @@ static void snap_emit_logs(snap_state_t *st, snap_ctx_t *ctx)
 static void snap_process_line(snap_ctx_t *ctx);
 
 /*
- * Drain newly-arrived bytes from the C3 relay ring and feed them to the
+ * Drain newly-arrived bytes from the target relay ring and feed them to the
  * framebuffer collector / log accumulator.  We track the consumed ring offset
  * (`s_next`) so only bytes written since the previous poll are processed; the
  * ring overwrites old data, so we cap to what is still valid.
@@ -2462,11 +2452,9 @@ esp_err_t flasher_net_init(void)
     /* Runtime device identity: seed from Kconfig defaults + NVS overlay, before
      * the HTTP server serves /api/v1/devices.  NVS is initialised in app_main
      * before this call, so the NVS-backed overlay loads cleanly. */
-    ESP_LOGI(TAG, "diag: loading device identity");
     ESP_ERROR_CHECK(device_identity_init());
 
     /* Ring-buffer locks. */
-    ESP_LOGI(TAG, "diag: creating log mutexes");
     s_s31_mutex = xSemaphoreCreateMutex();
     s_c3_mutex = xSemaphoreCreateMutex();
     if (s_s31_mutex == NULL || s_c3_mutex == NULL) {
@@ -2475,10 +2463,8 @@ esp_err_t flasher_net_init(void)
         if (s_c3_mutex) vSemaphoreDelete(s_c3_mutex);
         return ESP_FAIL;
     }
-    ESP_LOGI(TAG, "diag: log mutexes created");
 
     /* Cluster flash API: firmware-storage lock, job queue, flash state. */
-    ESP_LOGI(TAG, "diag: creating cluster state");
     s_upload_mutex = xSemaphoreCreateMutex();
     s_flash_mutex = xSemaphoreCreateMutex();
     s_job_queue = xQueueCreate(JOB_QUEUE_LEN, sizeof(flasher_net_flash_job_t));
@@ -2503,12 +2489,9 @@ esp_err_t flasher_net_init(void)
 
     /* 1. esp_log -> ring buffer. */
     esp_log_set_vprintf(log_vprintf);
-    ESP_LOGI(TAG, "diag: esp_log vprintf installed");
 
     /* 2. TCP/IP stack + event loop. */
-    ESP_LOGI(TAG, "diag: esp_netif_init");
     ESP_ERROR_CHECK(esp_netif_init());
-    ESP_LOGI(TAG, "diag: esp_event_loop_create_default");
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     /* 2b. Flasher HTTP relay, started ONCE at boot.  esp_http_server binds to
@@ -2522,7 +2505,6 @@ esp_err_t flasher_net_init(void)
 
 #if defined(CONFIG_FEA_TRANSPORT_ETH)
     /* 3. Ethernet driver. */
-    ESP_LOGI(TAG, "diag: eth_init entry");
     esp_eth_handle_t eth_handle = NULL;
     ESP_ERROR_CHECK(eth_init(&eth_handle));
 
@@ -2599,7 +2581,7 @@ esp_err_t flasher_net_init(void)
                                                wifi_event_handler, NULL));
 #endif
 
-    /* 7. Relay the CDC-ACM inbound stream (C3 console) to /c3logs. */
+    /* 7. Relay the CDC-ACM inbound stream (target console) to /c3logs. */
     flasher_net_c3log_set_capture_hook(c3log_capture);
 
     /* 8. Transport-selection task: prefer Ethernet, else Wi-Fi (join or

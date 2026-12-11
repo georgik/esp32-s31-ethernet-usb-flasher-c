@@ -26,7 +26,7 @@ extern "C" {
  *  - an esp_http_server exposing:
  *      - `/`          index + link status
  *      - `/logs`      the S31's own esp_log output (real-time),
- *      - `/c3logs`    the C3 serial output relayed over the USB CDC-ACM link,
+ *      - `/c3logs`    the target's serial output relayed over the USB CDC-ACM link,
  *  - and redirects `esp_log` `vprintf` into a ring buffer that `/logs` serves.
  *
  * Safe to call once from app_main.
@@ -36,12 +36,12 @@ extern "C" {
 esp_err_t flasher_net_init(void);
 
 /**
- * @brief Feed a chunk of the C3's serial output into the `/c3logs` buffer.
+ * @brief Feed a chunk of the target's serial output into the `/c3logs` buffer.
  *
  * Call this from the USB CDC-ACM read path (or any place that observes the
- * C3's console) so it can be relayed to the cluster.
+ * target's console) so it can be relayed to the cluster.
  *
- * @param[in] buf   data received from the C3.
+ * @param[in] buf   data received from the target.
  * @param[in] len   number of bytes in `buf`.
  */
 void flasher_net_c3log_write(const uint8_t *buf, size_t len);
@@ -52,10 +52,10 @@ void flasher_net_c3log_write(const uint8_t *buf, size_t len);
 void flasher_net_c3log_reset(void);
 
 /**
- * @brief Install a hook invoked for every inbound CDC-ACM byte from the C3.
+ * @brief Install a hook invoked for every inbound CDC-ACM byte from the target.
  *
  * The esp-serial-flasher CDC-ACM port calls this for each chunk of data it
- * reads from the C3's USB device, so it can relay the C3's serial console to
+ * reads from the target's USB device, so it can relay the target's serial console to
  * `/c3logs`.  Pass NULL to disable.
  *
  * @param[in] hook  function called with the received bytes; may be NULL.
@@ -147,9 +147,8 @@ void flasher_net_ws_close(httpd_handle_t hd, int fd);
  *
  * The standalone flasher is normally driven by the `espbrew` Go client over the
  * board's Gigabit Ethernet.  The client speaks a small HTTP + WebSocket API
- * (mirroring the Rust `spi-slave` cluster node) and, once the S31 implements
- * it, can upload a firmware image and flash it onto the C3 that is attached to
- * the S31's USB port:
+ * and can upload a firmware image and flash it onto the target attached to
+ * the node's USB port:
  *
  *   GET  /api/v1/devices            -> JSON list of available devices
  *   POST /api/v1/flash/upload       -> multipart 'firmware' field, {file_id,size}
@@ -159,7 +158,7 @@ void flasher_net_ws_close(httpd_handle_t hd, int fd);
  * The upload handler stages the firmware in PSRAM keyed by a generated
  * `file_id`.  The submit handler queues a flash job.  A flash worker task
  * (created by the app) pulls jobs off the queue, flashes the staged firmware
- * onto the C3 over the USB CDC-ACM link, and reports progress through
+ * onto the target over the USB CDC-ACM link, and reports progress through
  * flasher_net_flash_set_state() which the WebSocket progress endpoint relays.
  */
 
@@ -171,7 +170,7 @@ void flasher_net_ws_close(httpd_handle_t hd, int fd);
  *  are ignored for reset jobs. */
 typedef struct {
     char     file_id[32];   /* staged firmware id (see flasher_net_flash_get_upload) */
-    uint32_t offset;        /* flash offset in the C3 image                        */
+    uint32_t offset;        /* flash offset in the target image                    */
     bool     erase;         /* erase before flash                                  */
     char     device_path[128]; /* selector advertised by /api/v1/devices           */
     bool     reset_target;  /* true => restart the target, do not flash            */

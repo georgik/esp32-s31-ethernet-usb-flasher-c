@@ -20,9 +20,9 @@ extern "C" {
  *
  *  - LED_STATE_BOOT        solid blue    - initial boot, cluster-comms not up yet
  *  - LED_STATE_OPERATIONAL solid green   - DHCP acquired, board is operational
- *  - LED_STATE_ERASE       cycling orange- erasing the C3 flash region
- *  - LED_STATE_FLASH       cycling green - writing firmware to the C3
- *  - LED_STATE_REBOOT      quick white flash - target (C3) reboot requested
+ *  - LED_STATE_ERASE       cycling orange- erasing the target flash region
+ *  - LED_STATE_FLASH       cycling green - writing firmware to the target
+ *  - LED_STATE_REBOOT      quick white flash - target reboot requested
  *  - LED_STATE_IDLE        solid green   - flashed, idle, waiting for another job
  *  - LED_STATE_ERROR       pulsing red   - a flash job failed (target/link error)
  *  - LED_STATE_PANIC       solid red     - panic / crash
@@ -72,7 +72,7 @@ void led_state_set(led_state_t state);
  *
  * A short, self-contained white flash that reverts to the previously set state
  * once it finishes.  Call this right after issuing the target reset so the
- * operator sees the C3 reboot.
+ * operator sees the target reboot.
  */
 void led_state_reboot_flash(void);
 

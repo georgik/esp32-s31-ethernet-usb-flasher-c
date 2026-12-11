@@ -750,7 +750,7 @@ esp_err_t cdc_acm_host_close(cdc_acm_dev_hdl_t cdc_hdl)
     // time a rebooting target (e.g. ESP32-S3-BOX-3) may have silently re-enumerated
     // its USB (bus reset, same address, no DEV_GONE/NEW_DEV event). The held handle
     // then no longer matches the CDC client's opened-dev map, so usb_host_interface
-    // release() returns ESP_ERR_INVALID_STATE. The normal (C3) path is unaffected
+    // release() returns ESP_ERR_INVALID_STATE. The normal (target) path is unaffected
     // because that call still succeeds here; only the stale-target path stops
     // aborting the whole flasher and instead returns an error we can ignore.
     cdc_dev->data.in_polling = false;

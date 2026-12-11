@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>espbrew-node on the ESP32-S31</title>
+<style>
+  body {
+    max-width: 46em;
+    margin: 2em auto;
+    padding: 0 1em;
+    font: 15px/1.55 Georgia, "Times New Roman", serif;
+    color: #222;
+    background: #fdfdfa;
+  }
+  h1 { font-size: 1.5em; margin-bottom: 0.2em; }
+  h2 { font-size: 1.1em; margin-top: 1.8em; }
+  .tagline { color: #555; font-style: italic; margin-top: 0; }
+  .flash {
+    margin: 1.5em 0;
+    padding: 1em;
+    border: 1px solid #bbb;
+    background: #f4f2ec;
+  }
+  .flash a.main {
+    font-weight: bold;
+    font-size: 1.05em;
+  }
+  table { border-collapse: collapse; margin: 0.5em 0; }
+  th, td { border: 1px solid #ccc; padding: 3px 10px; text-align: left; font-size: 0.95em; }
+  th { background: #eee; }
+  code, pre { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 0.9em; }
+  pre { background: #f4f2ec; border: 1px solid #ddd; padding: 0.7em; overflow-x: auto; }
+  hr { border: none; border-top: 1px solid #ccc; margin: 2em 0 1em; }
+  .footer { color: #666; font-size: 0.85em; }
+  a { color: #8b2f1e; }
+</style>
+</head>
+<body>
+
+<h1>espbrew-node on the ESP32-S31</h1>
+<p class="tagline">
+A network-attached USB flasher: the ESP32-S31 coreboard runs this firmware and
+programs any ESP32 target board plugged into its USB host port, driven over
+Ethernet by the <em>espbrew</em> client (HTTP + WebSocket flash API, live
+target console, target restart, and self-update over the same API).
+</p>
+
+<div class="flash">
+  <p>
+    <a class="main" href="https://espressif.github.io/esp-launchpad/minimal-launchpad/?flashConfigURL=https://georgik.github.io/esp32-s31-ethernet-usb-flasher-c/espbrew-node-flash.toml">
+    Flash a board with ESP Launchpad</a>
+    (web flasher, Chrome or Edge). Plug in the board, press Connect, then
+    Flash. The four images below are written in one go.
+  </p>
+</div>
+
+<h2>What is required</h2>
+<ul>
+  <li>An ESP32-S31 coreboard (Gigabit Ethernet variant, 16 MB flash).</li>
+  <li>Chrome or Edge (the Web Serial API).</li>
+  <li>Optionally: an ESP32 target board on the node's USB host port, and an
+      Ethernet cable to your network.</li>
+</ul>
+
+<h2>The images</h2>
+<table>
+  <tr><th>Address</th><th>File</th><th>Contents</th></tr>
+  <tr><td><code>0x02000</code></td>
+      <td><a href="images/bootloader.bin">bootloader.bin</a></td>
+      <td>Second-stage bootloader. The S31 boots from 0x2000, not 0x0.</td></tr>
+  <tr><td><code>0x08000</code></td>
+      <td><a href="images/partition-table.bin">partition-table.bin</a></td>
+      <td>OTA-capable partition table (factory + ota_0/ota_1).</td></tr>
+  <tr><td><code>0x10000</code></td>
+      <td><a href="images/ota_data_initial.bin">ota_data_initial.bin</a></td>
+      <td>otadata: makes a fresh board boot the factory app.</td></tr>
+  <tr><td><code>0x20000</code></td>
+      <td><a href="images/app.bin">app.bin</a></td>
+      <td>The espbrew-node firmware.</td></tr>
+</table>
+
+<p>
+  Checksums are in <a href="images/SHA256SUMS">SHA256SUMS</a>.
+  For recovery there is also <a href="images/espbrew-node-merged.bin">espbrew-node-merged.bin</a>,
+  a single image (bootloader + table + otadata + app) flashed at <code>0x0</code>.
+</p>
+
+<h2>Flashing by hand</h2>
+<p>If you prefer the command line:</p>
+<pre>esptool.py --chip esp32s31 write_flash \
+    0x2000  images/bootloader.bin \
+    0x8000  images/partition-table.bin \
+    0x10000 images/ota_data_initial.bin \
+    0x20000 images/app.bin</pre>
+
+<h2>After flashing</h2>
+<p>
+  The board reboots into the node firmware. On the serial console (115200
+  baud) watch for the <code>=== espbrew-node ===</code> banner, the DHCP
+  lease, and the web-UI URL. Open the board's IP in a browser for the status
+  page (target status, live logs, restart-target button). Then point the
+  <em>espbrew</em> client at it:
+</p>
+<pre>espbrew flash --cluster http://&lt;board-ip&gt;          # flash a board on the USB host port
+espbrew target reset --cluster http://&lt;board-ip&gt;   # restart the attached target
+espbrew flash --cluster http://&lt;board-ip&gt;/system   # self-update the node itself</pre>
+<p>
+  See the <a href="flash-readme.md">flash readme</a> for troubleshooting and
+  the <a href="https://github.com/georgik/esp32-s31-ethernet-usb-flasher-c">project README</a>
+  for the full API.
+</p>
+
+<hr>
+<p class="footer">
+  Source: <a href="https://github.com/georgik/esp32-s31-ethernet-usb-flasher-c">github.com/georgik/esp32-s31-ethernet-usb-flasher-c</a>.
+  The images are rebuilt by
+  <a href="https://github.com/georgik/esp32-s31-ethernet-usb-flasher-c/actions/workflows/deploy-s31-launchpad.yml">CI</a>
+  whenever the firmware changes. The flashing interface is
+  <a href="https://github.com/espressif/esp-launchpad">ESP Launchpad</a> by Espressif.
+</p>
+
+</body>
+</html>

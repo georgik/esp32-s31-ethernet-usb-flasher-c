@@ -10,7 +10,7 @@
 # esp_driver_jpeg (JPEG encode, SOC_JPEG_ENCODE_SUPPORTED) directly.  The
 # managed espressif/esp_camera + espressif/esp_video components do NOT support
 # esp32s31 in the component resolver, so they are deliberately avoided.
-# See wiki/s31-korvo-camera-integration-plan.md for the full rationale.
+
 #
 # NOTE ON GATING STRATEGY
 # -----------------------

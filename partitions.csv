@@ -1,8 +1,7 @@
 # Name,   Type, SubType, Offset,  Size, Flags
 #
 # Custom partition table for the ESP32-S31 flasher.  OTA-capable layout for the
-# board's OWN firmware update (`espbrew flash --cluster http://<board>/system`,
-# see wiki/s31-system-firmware-update.md):
+# board's OWN firmware update (`espbrew flash --cluster http://<board>/system`):
 #
 #   - `factory` (4M) is a guaranteed recovery baseline — the OTA path never
 #     writes it; if both OTA slots go bad, rollback lands here.

@@ -6,23 +6,14 @@
 
 /*
  * espbrew-node (ESP-IDF / C) — network-attached USB host that flashes/monitors
- * any ESP32 espbrew-target.  (Formerly branded "S31 -> C3 flasher"; the node
- * is chip-agnostic, so the generic espbrew-node name is used throughout.)
+ * any ESP32 espbrew-target.  The node is chip-agnostic.
  *
- * Port of the S31 flasher that previously lived in Rust
- * (spi-slave/src/flasher.rs + usb_monitor.rs).  It reuses the official
- * `esp-serial-flasher` C library for the serial download protocol and the
- * esp32_usb_cdc_acm port for the USB CDC-ACM *host* side, exactly like
- * esp-serial-flasher's own esp32_usb_cdc_acm_example.
+ * It reuses the official `esp-serial-flasher` C library for the serial download
+ * protocol and the esp32_usb_cdc_acm port for the USB CDC-ACM *host* side,
+ * exactly like esp-serial-flasher's own esp32_usb_cdc_acm_example.
  *
- * Purpose: gain visibility into the node -> target flashing path.  If this C
- * reference implementation flashes the target successfully while the Rust port
- * hangs, the bug is in the Rust port; if it hangs in the same place, the
- * bug is in the node's USB host transport.
- *
- * The C3 is reset into download mode automatically by esp_loader_connect()
- * through the port's enter_bootloader() op (DTR/RTS sequence), mirroring the
- * Rust reset_c3_over_usb() in usb_monitor.rs.
+ * The target is reset into download mode automatically by esp_loader_connect()
+ * through the port's enter_bootloader() op (DTR/RTS sequence).
  */
 
 #include <stdio.h>
@@ -98,10 +89,9 @@ static bool target_detect_hook(void)
 }
 
 /*
- * The C3 firmware image is NOT embedded in this binary.  It is uploaded by the
- * espbrew cluster client and staged in RAM — see flasher_net_flash_get_upload()
- * and the `flash_worker` job below.  (An earlier prototype embedded a fixed
- * c3_flash.bin via bin2array.cmake; that machinery was removed during cleanup.)
+ * The target firmware image is NOT embedded in this binary.  It is uploaded by
+ * the espbrew cluster client and staged in RAM — see flasher_net_flash_get_upload()
+ * and the `flash_worker` job below.
  */
 
 /* ─── USB host library event task ──────────────────────────────────────── */
@@ -306,14 +296,14 @@ static esp_loader_error_t worker_flash(esp_loader_t *loader,
  * Flash worker task.  Pulls jobs queued by `POST /api/v1/flash` and flashes the
  * staged firmware onto the target over USB.
  *
- * A flash operation can span several partitions (Rust client: 1; ESP-IDF
- * client: bootloader + partition-table + app).  We keep ONE flash session open
- * across all of them — the port + loader are initialised and connected once, on
- * the first partition — so the target stays in download mode between partitions.
- * We reset the target only ONCE, after the last partition, when the job queue
- * has been quiet for FLASH_IDLE_RESET_MS (the client submits nothing more).
- * This is what makes the multi-partition ESP-IDF path work: previously the
- * target was reset after every partition, so partition 2 could never connect.
+ * A flash operation can span several partitions (espbrew remote client: 1;
+ * ESP-IDF client: bootloader + partition-table + app).  We keep ONE flash
+ * session open across all of them — the port + loader are initialised and
+ * connected once, on the first partition — so the target stays in download mode
+ * between partitions.  We reset the target only ONCE, after the last partition,
+ * when the job queue has been quiet for FLASH_IDLE_RESET_MS (the client submits
+ * nothing more).  This is what makes the multi-partition ESP-IDF path work: the
+ * target must stay in download mode between partitions.
  */
 static void flash_worker(void *arg)
 {
@@ -326,8 +316,7 @@ static void flash_worker(void *arg)
      * esp32_usb_port_init) then tries, in order and returning on first
      * success: (1) Espressif USB-Serial-JTAG 0x303a:0x1001, (2) any CP210x
      * (PID 0 = any), (3) any CH340/CH341 (PID 0 = any).  Because the match
-     * happens at runtime, adding a new board needs NO firmware rebuild.  See
-     * wiki/s31-usb-device-support.md for bridges outside these three. */
+     * happens at runtime, adding a new board needs NO firmware rebuild. */
     esp32_usb_cdc_acm_port_t port = {
         .port.ops = &esp32_usb_cdc_acm_ops,
         .device_vid = USB_VID_PID_AUTO_DETECT,   // any vendor — see note above
@@ -541,8 +530,8 @@ void app_main(void)
     ESP_ERROR_CHECK(cdc_acm_host_install(NULL));
 
     /* Flash worker: pulls jobs queued by the espbrew cluster API
-     * (POST /api/v1/flash) and flashes the staged firmware onto the C3 over the
-     * USB CDC-ACM link, reporting progress to the cluster.  Each job is a single
+     * (POST /api/v1/flash) and flashes the staged firmware onto the target over
+     * the USB CDC-ACM link, reporting progress to the cluster.  Each job is a single
      * flash attempt — the worker does not re-flash on USB disconnect. */
     if (pdTRUE != xTaskCreate(flash_worker, "flash_worker", 8192,
                               xTaskGetCurrentTaskHandle(), 15, NULL)) {
@@ -550,7 +539,7 @@ void app_main(void)
         return;
     }
 
-    ESP_LOGI(TAG, "ready. flash the C3 with:");
+    ESP_LOGI(TAG, "ready. flash the target with:");
     ESP_LOGI(TAG, "  ESPBREW_CLUSTER=<espbrew-host> espbrew flash");
     /* app_main idles here; the flash_worker task does the flashing. */
     while (1) {

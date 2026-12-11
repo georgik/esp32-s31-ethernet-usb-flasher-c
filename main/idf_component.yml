@@ -1,5 +1,5 @@
 dependencies:
-  # USB CDC-ACM host driver (enumerates the C3's USB Serial JTAG as a CDC port).
+  # USB CDC-ACM host driver (enumerates the target's USB Serial JTAG as a CDC port).
   usb_host_cdc_acm:
     version: ^2
     rules:
@@ -15,3 +15,10 @@ dependencies:
     - if: target in [esp32s31]
   espressif/led_strip: ^3.1.1
   espressif/network_provisioning: '*'
+  #
+  # The on-board DVP camera (Korvo-1 only) is feature-gated on CONFIG_FEA_CAMERA.
+  # It is NOT declared here: the camera_server component drives the low-level,
+  # esp32s31-capable drivers esp_driver_cam + esp_driver_jpeg directly (they ship
+  # with esp-idf and are pulled in only when CONFIG_FEA_CAMERA=y, see
+  # components/camera_server/CMakeLists.txt).  The managed espressif/esp_camera
+  # + espressif/esp_video components do NOT support esp32s31 and are avoided.

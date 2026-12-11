@@ -24,7 +24,7 @@ config FEA_BLE_PROVISIONING
 # here — the divergence is chosen purely by which of these options is set in
 # the board's sdkconfig (see sdkconfig.coreboard / sdkconfig.korvo).  All
 # divergence is selected at compile time behind these gates, so one source tree
-# builds both boards (see wiki/s31-korvo-camera-integration-plan.md).
+# builds both boards.
 #
 config FEA_TRANSPORT_ETH
 	bool "Gigabit Ethernet transport (S31 coreboard)"
@@ -53,8 +53,7 @@ config FEA_CAMERA
 	  The camera stack is built directly on the low-level, esp32s31-capable
 	  drivers esp_driver_cam (DVP capture) and esp_driver_jpeg (JPEG encode) —
 	  NOT the managed espressif/esp_camera + espressif/esp_video components,
-	  which do not support the esp32s31 target.  See
-	  wiki/s31-korvo-camera-integration-plan.md.
+	  which do not support the esp32s31 target.
 
 #
 # espbrew device advertisement (the relayed target's identity).
