@@ -5,11 +5,15 @@
  */
 
 /*
- * Onboard status LED for the S31 -> C3 flasher.
+ * Onboard status LED for the espbrew-node.
  *
- * A single WS2812 RGB pixel (on GPIO60, driven by RMT channel 0) shows the
+ * A single WS2812 RGB pixel (on a board-specific GPIO via RMT channel 0,
+ * selected at compile time via CONFIG_FEA_CAMERA — see LED_GPIO below) shows the
  * flasher's state at a low brightness so it does not blind an operator sitting
  * next to the board:
+ *
+ *   - Korvo-1        : GPIO37
+ *   - S31 coreboard  : GPIO60 (via a BSS138 level shifter)
  *
  *   blue   - boot
  *   green  - operational (DHCP acquired) / idle after a flash
@@ -43,7 +47,16 @@
 #define LED_TAG "led_state"
 
 /* ─── hardware ──────────────────────────────────────────────────────────── */
-#define LED_GPIO         60   /* WS2812 data line (S31 coreboard, via BSS138 shifter) */
+/* WS2812 data line.  The pixel sits on a different pin per board, selected at
+ * compile time so a single source tree builds both:
+ *   - Korvo-1   -> GPIO37  (CONFIG_FEA_CAMERA is the Korvo-only feature gate)
+ *   - S31 coreboard -> GPIO60 (via a BSS138 shifter)
+ */
+#if defined(CONFIG_FEA_CAMERA)
+#define LED_GPIO 37   /* WS2812 data line (ESP32-S31 Korvo-1) */
+#else
+#define LED_GPIO 60   /* WS2812 data line (S31 coreboard, via BSS138 shifter) */
+#endif
 #define LED_LED_COUNT    1    /* single pixel                                          */
 
 /* Peak brightness.  ~5% of full (255) — the onboard WS2812 is a very bright LED,
@@ -73,6 +86,16 @@ static const rgb_t C_ERASE   = { 160,  74,  0 }; /* orange */
 static const rgb_t C_REBOOT  = {  95,  95, 95 }; /* white  */
 static const rgb_t C_PANIC   = { 120,  10,  0 }; /* red    */
 static const rgb_t C_OFF     = {   0,   0,  0 }; /* off    */
+
+/* Provisioning-mode blink colours.  The pixel alternates between red and blue
+ * so an operator walking up to an unprovisioned board can immediately see that
+ * it needs Wi-Fi credentials supplied. */
+static const rgb_t C_PROV_RED  = { 120,  10,   0 }; /* red    */
+static const rgb_t C_PROV_BLUE = {  12,  12,  90 }; /* blue   */
+
+/* Alternate the red/blue provisioning blink every this many render frames.
+ * At LED_REFRESH_MS/frame a step of 10 is ~200 ms per colour. */
+#define LED_PROV_TOGGLE_ITERS 10
 
 /* ─── state ─────────────────────────────────────────────────────────────── */
 static led_strip_handle_t s_led = NULL;
@@ -210,6 +233,12 @@ static void led_render_task(void *arg)
             case LED_STATE_BOOT:      led_set(C_BOOT,    breath); break;   /* pulsating blue */
             case LED_STATE_OPERATIONAL: led_set(C_OPER,  LED_BRIGHT_MAX); break;
             case LED_STATE_IDLE:      led_set(C_OPER,    LED_BRIGHT_MAX); break;
+            case LED_STATE_PROVISION:   /* alternating red <=> blue */
+                led_set((iter / LED_PROV_TOGGLE_ITERS) % 2
+                            ? C_PROV_RED : C_PROV_BLUE, LED_BRIGHT_MAX);
+                break;
+
+            case LED_STATE_ERROR:     led_set(C_PANIC,   cycle_brightness(iter)); break;  /* pulsing red */
             case LED_STATE_PANIC:     led_set(C_PANIC,   LED_BRIGHT_MAX); break;
             case LED_STATE_ERASE:     led_set(C_ERASE,   breath);         break;
             case LED_STATE_FLASH: /* rotating rainbow */

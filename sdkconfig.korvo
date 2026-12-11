@@ -1,0 +1,29 @@
+# Per-board defconfig for the ESP32-S31 Korvo-1 board (no Ethernet).
+#
+# This is a MINIMAL override file — it only lists the options that differ from
+# sdkconfig.defaults.  Everything else is inherited from sdkconfig.defaults.
+# It is merged AFTER sdkconfig.defaults when building:
+#
+#     idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.korvo" build
+#
+# The Korvo-1 has NO Ethernet, so the Ethernet transport is disabled and the
+# firmware uses Wi-Fi / SoftAP provisioning exclusively.  The Korvo has a DVP
+# camera, enabled below (CONFIG_FEA_CAMERA=y) which activates the camera_server
+# component (components/camera_server) and pulls esp_driver_cam + esp_driver_jpeg
+# (self-contained, esp32s31-capable — no managed esp_camera/esp_video needed).
+CONFIG_FEA_TRANSPORT_ETH=n
+CONFIG_FEA_CAMERA=y
+
+# --- espbrew device advertisement (see components/flasher_net/Kconfig.projbuild) ---
+# The Korvo-1 relays an ESP32-S3-BOX-3 over its USB CDC-ACM port, so advertise
+# that target.  The flash relay auto-detects the chip at runtime, but espbrew's
+# client (espbrew.toml --filter-board/--filter-chip) selects this node by these
+# advertised values, so they MUST match the real target.  To repoint a node at a
+# different target, change these three and rebuild — no source edits.
+CONFIG_ESPBREW_NODE_ID="s31-function-core"
+CONFIG_ESPBREW_DEVICE_ID="esp32s3box3-0001"
+CONFIG_ESPBREW_DEVICE_PATH="/dev/ttyACM0"
+CONFIG_ESPBREW_DEVICE_CHIP="esp32s3"
+CONFIG_ESPBREW_DEVICE_BOARD="ESP32-S3-BOX-3"
+CONFIG_ESPBREW_DEVICE_VID="0x303a"
+CONFIG_ESPBREW_DEVICE_PID="0x1001"

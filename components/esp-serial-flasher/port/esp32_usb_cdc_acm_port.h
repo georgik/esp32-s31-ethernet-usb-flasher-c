@@ -76,6 +76,7 @@ typedef struct {
     bool                 _is_usb_serial_jtag;
     bool                 _is_deinit;      /*!< deinit guard — see usb_port_deinit_impl */
     bool                 _disconnected;   /*!< device already gone — USB host lib tore down the interface, so skip cdc_acm_host_close to avoid ESP_ERR_INVALID_STATE abort */
+    uint8_t              _opened_addr;    /*!< USB device address at open time — used to detect a silent re-enumeration (address change) at deinit */
     int64_t              _time_end;
 } esp32_usb_cdc_acm_port_t;
 

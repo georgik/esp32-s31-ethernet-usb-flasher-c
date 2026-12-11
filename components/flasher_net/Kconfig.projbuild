@@ -1,0 +1,128 @@
+config FEA_BLE_PROVISIONING
+	bool "Wi-Fi provisioning over Bluetooth LE"
+	default n
+	help
+	  Use Bluetooth LE (network_prov_scheme_ble) as the Wi-Fi fallback
+	  provisioning transport instead of the default SoftAP transport.
+
+	  Enabling this pulls the Bluedroid BLE host (GATT server) and the
+	  network_provisioning BLE scheme into the image, adding roughly 640 KB
+	  to the firmware.  Leave disabled for the default SoftAP transport,
+	  which needs no BT host.
+
+	  To re-enable later: set CONFIG_FEA_BLE_PROVISIONING=y here AND
+	  CONFIG_BT_ENABLED=y in sdkconfig.defaults, because the BLE scheme needs
+	  the BT host.  The transport is selected at compile time via #ifdef, so
+	  the SoftAP path (the default) keeps the image lean.
+
+#
+# Multi-board feature-gates.
+#
+# The firmware runs on two ESP32-S31 boards that share the same SoC (esp32s31)
+# but differ in transport (Ethernet vs Wi-Fi) and peripherals (Korvo has a
+# camera).  Both boards select the SAME target, so there is NO target guard
+# here — the divergence is chosen purely by which of these options is set in
+# the board's sdkconfig (see sdkconfig.coreboard / sdkconfig.korvo).  All
+# divergence is selected at compile time behind these gates, so one source tree
+# builds both boards.
+#
+config FEA_TRANSPORT_ETH
+	bool "Gigabit Ethernet transport (S31 coreboard)"
+	default y
+	help
+	  Enable the Gigabit Ethernet transport (RGMII EMAC + generic PHY + DHCP).
+
+	  The S31 *coreboard* has Ethernet, so this defaults to y.  The ESP32-S31
+	  Korvo-1 board has no Ethernet, so set it to n for Korvo — the firmware
+	  then uses Wi-Fi / SoftAP provisioning exclusively.  ALL Ethernet code in
+	  flasher_net is compiled out when this is disabled, keeping the Korvo
+	  image lean (no EMAC driver, no RGMII pinmux).
+
+config FEA_CAMERA
+	bool "On-board DVP camera server"
+	default n
+	help
+	  Enable the on-board DVP camera server.  Only the ESP32-S31 Korvo-1 has a
+	  camera (OV3660 / SC101IOT), so this defaults to n.
+
+	  When enabled it pulls in the self-contained camera_server component, which
+	  serves espbrew's /api/v1/cameras and /api/v1/cameras/capture endpoints from
+	  the S31, letting the board play the role of the espbrew camera server
+	  (same pattern as the flasher-relay).
+
+	  The camera stack is built directly on the low-level, esp32s31-capable
+	  drivers esp_driver_cam (DVP capture) and esp_driver_jpeg (JPEG encode) —
+	  NOT the managed espressif/esp_camera + espressif/esp_video components,
+	  which do not support the esp32s31 target.
+
+#
+# espbrew device advertisement (the relayed target's identity).
+#
+# The board answers GET /api/v1/devices with a JSON array describing the target
+# it relays over USB CDC-ACM.  These fields are ADVERTISED to the espbrew client,
+# which uses chip_type / board_model / alias / tags to SELECT the endpoint from
+# espbrew.toml.  They are purely descriptive:
+#
+#   * The actual flash relay AUTO-DETECTS the target chip at runtime
+#     (esp_loader_init_serial -> loader_detect_chip), so changing chip_type /
+#     board_model here does NOT require a different flash path — the same image
+#     flashes a C3 or an S3 unchanged.
+#   * Because they are Kconfig strings, each board picks its own values at build
+#     time via its sdkconfig (see sdkconfig.coreboard / sdkconfig.korvo).  To
+#     point a node at a different target, set these in that board's sdkconfig
+#     and rebuild — NO source edits, matching the multi-board pattern above.
+#
+# The espbrew.toml client filter (--filter-board/--filter-chip/--filter-alias)
+# must match these advertised values so the client selects this endpoint.
+#
+config ESPBREW_NODE_ID
+	string "Node id advertised to the espbrew client"
+	default "s31-function-core"
+	help
+	  The node_id field in GET /api/v1/devices.  Identifies the S31 board itself
+	  on the espbrew network.
+
+config ESPBREW_DEVICE_ID
+	string "Device id advertised for the relayed target"
+	default "esp32c3-0001"
+	help
+	  The device_id field in GET /api/v1/devices.  The espbrew client uses this
+	  (or the alias) to address the relayed target in flash/snap requests.
+
+config ESPBREW_DEVICE_PATH
+	string "Serial path advertised for the relayed target"
+	default "/dev/ttyACM0"
+	help
+	  The path / real_path fields in GET /api/v1/devices.  The client passes this
+	  back in the flash submit request; the relay opens whatever USB board is
+	  attached regardless (VID/PID are auto-detected at runtime).
+
+config ESPBREW_DEVICE_CHIP
+	string "Chip type of the relayed target"
+	default "esp32c3"
+	help
+	  The chip_type field in GET /api/v1/devices (e.g. esp32s3, esp32c3).  Set
+	  this to the chip of the board actually plugged into the S31's USB port.
+	  The flash relay re-detects the chip at runtime, so this only affects
+	  espbrew client-side device selection / display — not the flash path.
+
+config ESPBREW_DEVICE_BOARD
+	string "Board model of the relayed target"
+	default "ESP32-C3"
+	help
+	  The board_model field in GET /api/v1/devices (e.g. ESP32-S3-BOX-3).  Match
+	  it to the board plugged into the S31 so espbrew.toml can select this node
+	  with --filter-board.
+
+config ESPBREW_DEVICE_VID
+	string "USB vendor id of the relayed target"
+	default "0x303a"
+	help
+	  The vid field in GET /api/v1/devices (informational; the relay ignores it
+	  and opens any USB board).
+
+config ESPBREW_DEVICE_PID
+	string "USB product id of the relayed target"
+	default "0x1001"
+	help
+	  The pid field in GET /api/v1/devices (informational; the relay ignores it).

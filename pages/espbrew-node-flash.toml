@@ -1,0 +1,43 @@
+# ============================================================================
+# ESP Launchpad — Minimal Launchpad flash config: espbrew-node on ESP32-S31
+# ============================================================================
+# One-click browser flashing (Web Serial) of the espbrew-node firmware for
+# the ESP32-S31 coreboard: a network-attached USB host that flashes any
+# ESP32 target board over USB.
+#
+# Open:
+#   https://espressif.github.io/esp-launchpad/minimal-launchpad/?flashConfigURL=https://georgik.github.io/esp32-s31-ethernet-usb-flasher-c/espbrew-node-flash.toml
+#
+# The image URLs below are STABLE — the CI workflow
+# (.github/workflows/deploy-s31-launchpad.yml) refreshes the binaries behind
+# them on every push to main that touches the firmware.
+#
+# Flash layout (ESP32-S31, OTA-capable partition table):
+#   0x02000   bootloader          (S31 boots from 0x2000, NOT 0x0)
+#   0x08000   partition table     (factory app @ 0x20000)
+#   0x10000   ota_data_initial    (otadata: boots the factory app on a fresh board)
+#   0x20000   app (factory)       (espbrew-node firmware)
+# ============================================================================
+
+esp_toml_version = 1.0
+
+supported_apps = ["espbrew-node-S31-coreboard"]
+
+# Multipart flashing: the firmware is a set of parts at fixed addresses.
+multipart = true
+
+# Target chip — must match the image.<chip> key below. esptool-js (used by
+# ESP Launchpad) supports esp32s31.
+chip = "esp32s31"
+
+["espbrew-node-S31-coreboard"]
+readme.text = "https://georgik.github.io/esp32-s31-ethernet-usb-flasher-c/flash-readme.md"
+console_baudrate = 115200
+
+image.esp32s31.parts = [
+    "https://georgik.github.io/esp32-s31-ethernet-usb-flasher-c/images/bootloader.bin",
+    "https://georgik.github.io/esp32-s31-ethernet-usb-flasher-c/images/partition-table.bin",
+    "https://georgik.github.io/esp32-s31-ethernet-usb-flasher-c/images/ota_data_initial.bin",
+    "https://georgik.github.io/esp32-s31-ethernet-usb-flasher-c/images/app.bin",
+]
+image.esp32s31.addresses = ["0x2000", "0x8000", "0x10000", "0x20000"]

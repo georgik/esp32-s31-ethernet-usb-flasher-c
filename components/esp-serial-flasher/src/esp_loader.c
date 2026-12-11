@@ -154,6 +154,92 @@ static esp_loader_error_t loader_ensure_spi_attached(esp_loader_t *loader)
     return ESP_LOADER_SUCCESS;
 }
 
+/*
+ * ESP32-C3 RTC watchdog registers.
+ *
+ * When a previously flashed application enabled the RTC watchdog (RWDT) and was
+ * then erased, the watchdog stays enabled through download mode. The ROM
+ * bootloader does not service it during a long erase/flash, so it can fire and
+ * reset the chip mid-stream (observed as Bulk OUT transfer errors / stalled
+ * erase on the USB link). esptool disables-and-autofeeds these watchdogs in its
+ * _post_connect(); we replicate that here, host-side, right after detecting the
+ * chip while it is still in download mode. The RWDT can be disabled; the Super
+ * Watchdog (SWD) can only be auto-fed.
+ */
+#define ESP32C3_RTC_CNTL_BASE              0x60008000
+#define ESP32C3_RTC_CNTL_WDTCONFIG0_REG    (ESP32C3_RTC_CNTL_BASE + 0x0090)
+#define ESP32C3_RTC_CNTL_WDTWPROTECT_REG   (ESP32C3_RTC_CNTL_BASE + 0x00A8)
+#define ESP32C3_RTC_CNTL_SWD_CONF_REG      (ESP32C3_RTC_CNTL_BASE + 0x00AC)
+#define ESP32C3_RTC_CNTL_SWD_WPROTECT_REG  (ESP32C3_RTC_CNTL_BASE + 0x00B0)
+#define ESP32C3_RTC_CNTL_WDT_WKEY          0x50D83AA1
+#define ESP32C3_RTC_CNTL_SWD_WKEY          0x8F1D312A
+#define ESP32C3_RTC_CNTL_SWD_AUTO_FEED_EN  (1U << 31)
+
+/*
+ * Disable the C3 RTC watchdog (RWDT) and auto-feed the Super Watchdog (SWD)
+ * host-side, while the chip is in download mode. Harmless to call on other
+ * targets, but guarded by the caller so it only runs for ESP32-C3.
+ */
+static esp_loader_error_t esp32c3_disable_watchdogs(esp_loader_t *loader)
+{
+    uint32_t swd_conf;
+
+    /* RTC WDT: unlock, disable, lock */
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32C3_RTC_CNTL_WDTWPROTECT_REG, ESP32C3_RTC_CNTL_WDT_WKEY));
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32C3_RTC_CNTL_WDTCONFIG0_REG, 0));
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32C3_RTC_CNTL_WDTWPROTECT_REG, 0));
+
+    /* Super WDT can't be disabled, only auto-fed */
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32C3_RTC_CNTL_SWD_WPROTECT_REG, ESP32C3_RTC_CNTL_SWD_WKEY));
+    RETURN_ON_ERROR(esp_loader_read_register(loader, ESP32C3_RTC_CNTL_SWD_CONF_REG, &swd_conf));
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32C3_RTC_CNTL_SWD_CONF_REG,
+                                               swd_conf | ESP32C3_RTC_CNTL_SWD_AUTO_FEED_EN));
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32C3_RTC_CNTL_SWD_WPROTECT_REG, 0));
+
+    LOADER_LOGI(loader, "ESP32-C3: disabled RTC watchdog / auto-fed super watchdog");
+    return ESP_LOADER_SUCCESS;
+}
+
+/*
+ * ESP32-S3 RTC watchdog registers — NOTE: different offsets than the C3
+ * (WDTCONFIG0 0x98 vs 0x90, WDTWPROTECT 0xB0 vs 0xA8, SWD_CONF 0xB4 vs 0xAC,
+ * SWD_WPROTECT 0xB8 vs 0xB0). Same WKEYs and AUTO_FEED_EN bit. Verified against
+ * esp-idf soc/esp32s3 rtc_cntl_reg.h and esptool's ESP32S3ROM.
+ */
+#define ESP32S3_RTC_CNTL_BASE              0x60008000
+#define ESP32S3_RTC_CNTL_WDTCONFIG0_REG    (ESP32S3_RTC_CNTL_BASE + 0x0098)
+#define ESP32S3_RTC_CNTL_WDTWPROTECT_REG   (ESP32S3_RTC_CNTL_BASE + 0x00B0)
+#define ESP32S3_RTC_CNTL_SWD_CONF_REG      (ESP32S3_RTC_CNTL_BASE + 0x00B4)
+#define ESP32S3_RTC_CNTL_SWD_WPROTECT_REG  (ESP32S3_RTC_CNTL_BASE + 0x00B8)
+#define ESP32S3_RTC_CNTL_WDT_WKEY          0x50D83AA1
+#define ESP32S3_RTC_CNTL_SWD_WKEY          0x8F1D312A
+#define ESP32S3_RTC_CNTL_SWD_AUTO_FEED_EN  (1U << 31)
+
+/*
+ * Disable the S3 RTC watchdog (RWDT) and auto-feed the Super Watchdog (SWD)
+ * host-side, while the chip is in download mode. Same rationale + esptool parity
+ * as the C3 path above; guarded by the caller so it only runs for ESP32-S3.
+ */
+static esp_loader_error_t esp32s3_disable_watchdogs(esp_loader_t *loader)
+{
+    uint32_t swd_conf;
+
+    /* RTC WDT: unlock, disable, lock */
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32S3_RTC_CNTL_WDTWPROTECT_REG, ESP32S3_RTC_CNTL_WDT_WKEY));
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32S3_RTC_CNTL_WDTCONFIG0_REG, 0));
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32S3_RTC_CNTL_WDTWPROTECT_REG, 0));
+
+    /* Super WDT can't be disabled, only auto-fed */
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32S3_RTC_CNTL_SWD_WPROTECT_REG, ESP32S3_RTC_CNTL_SWD_WKEY));
+    RETURN_ON_ERROR(esp_loader_read_register(loader, ESP32S3_RTC_CNTL_SWD_CONF_REG, &swd_conf));
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32S3_RTC_CNTL_SWD_CONF_REG,
+                                               swd_conf | ESP32S3_RTC_CNTL_SWD_AUTO_FEED_EN));
+    RETURN_ON_ERROR(esp_loader_write_register(loader, ESP32S3_RTC_CNTL_SWD_WPROTECT_REG, 0));
+
+    LOADER_LOGI(loader, "ESP32-S3: disabled RTC watchdog / auto-fed super watchdog");
+    return ESP_LOADER_SUCCESS;
+}
+
 esp_loader_error_t esp_loader_connect(esp_loader_t *loader, esp_loader_connect_args_t *connect_args)
 {
     loader->_port->ops->enter_bootloader(loader->_port);
@@ -161,6 +247,16 @@ esp_loader_error_t esp_loader_connect(esp_loader_t *loader, esp_loader_connect_a
     RETURN_ON_ERROR(loader->_protocol->initialize_conn(loader, connect_args));
 
     RETURN_ON_ERROR(loader_detect_chip(loader));
+
+    /* ESP32-C3 / S3: a previous application may have left the RTC watchdog enabled,
+     * which the ROM does not service during a long erase/flash and which can
+     * fire mid-stream. Disable it / auto-feed the super watchdog host-side
+     * (esptool does the same in _post_connect). */
+    if (loader->_target == ESP32C3_CHIP) {
+        RETURN_ON_ERROR(esp32c3_disable_watchdogs(loader));
+    } else if (loader->_target == ESP32S3_CHIP) {
+        RETURN_ON_ERROR(esp32s3_disable_watchdogs(loader));
+    }
 
     if (loader->_target == ESP32P4_CHIP && loader->_protocol_type == ESP_LOADER_PROTOCOL_SERIAL) {
         RETURN_ON_ERROR(loader_power_on_flash_esp32p4(loader));
@@ -253,6 +349,14 @@ esp_loader_error_t esp_loader_connect_with_stub_provider(esp_loader_t *loader,
     RETURN_ON_ERROR(loader->_protocol->initialize_conn(loader, connect_args));
 
     RETURN_ON_ERROR(loader_detect_chip(loader));
+
+    /* ESP32-C3 / S3: disable the RTC watchdog host-side before loading the stub,
+     * so a leftover enabled watchdog cannot reset the chip during the flash. */
+    if (loader->_target == ESP32C3_CHIP) {
+        RETURN_ON_ERROR(esp32c3_disable_watchdogs(loader));
+    } else if (loader->_target == ESP32S3_CHIP) {
+        RETURN_ON_ERROR(esp32s3_disable_watchdogs(loader));
+    }
 
     /* The stub attaches flash on startup, so it must already be powered */
     if (loader->_target == ESP32P4_CHIP) {
@@ -563,6 +667,10 @@ esp_loader_error_t esp_loader_flash_write(esp_loader_t *loader, esp_loader_flash
         attempt++;
         if (result != ESP_LOADER_SUCCESS && attempt < SERIAL_FLASHER_WRITE_BLOCK_RETRIES) {
             LOADER_LOGW(loader, "Flash write failed (attempt %u/%u), retrying",
+                        attempt, (unsigned)SERIAL_FLASHER_WRITE_BLOCK_RETRIES);
+            // TRACE: one line per retry so the retry cadence can be diffed
+            // against the Rust flasher's `[trace] ... RETRY` lines.
+            LOADER_LOGD(loader, "[trace] RETRY cmd=0x03 attempt %u/%u",
                         attempt, (unsigned)SERIAL_FLASHER_WRITE_BLOCK_RETRIES);
         }
     } while (result != ESP_LOADER_SUCCESS && attempt < SERIAL_FLASHER_WRITE_BLOCK_RETRIES);
