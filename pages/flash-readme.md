@@ -21,7 +21,9 @@ target console), a target-restart action, and self-update over the same API.
    baud) prints the `=== espbrew-node ===` banner, then brings up Ethernet
    (DHCP) or Wi-Fi provisioning.
 2. Note the IP from the boot log (or the SoftAP `PROV_xxxxxx` if the board
-   has no Ethernet yet). Open `http://<board-ip>/` for the web UI: node
+   has no Ethernet yet — it is an open AP; the ESP BLE Provisioning app asks
+   for a proof-of-possession, which is `s31`). Open `http://<board-ip>/` for
+   the web UI: node
    status, target status, `/logs` + `/targetlogs` live console links, and a
    **Restart target** button.
 3. Drive it with the espbrew client:

@@ -163,6 +163,31 @@ idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.korvo" build
 The advertised target identity (chip/board model used by espbrew device
 selection) is also Kconfig-driven — see `components/flasher_net/Kconfig.projbuild`.
 
+## Wi-Fi provisioning
+
+On first boot (nothing stored in NVS) the board enters provisioning mode —
+the status LED alternates red/blue — and advertises an **open** SoftAP named
+`PROV_<last 3 MAC bytes>` (e.g. `PROV_000001`). Once provisioned, it joins
+the stored AP instead and skips this mode.
+
+To supply credentials, connect to that AP and use the
+[ESP BLE Provisioning app](https://play.google.com/store/apps/details?id=com.espressif.provble)
+(Android; it also supports SoftAP provisioning). When it asks for the
+**proof-of-possession (PoP)**, enter:
+
+```
+s31
+```
+
+The PoP is required: provisioning runs with `SECURITY_1` (X25519 key exchange
++ AES-CTR), so the PoP stops neighbours from eavesdropping the password you
+submit or injecting their own credentials. The PoP string is set in
+`components/flasher_net/main/flasher_net.c` (`const char *pop = "s31";`).
+
+> BLE provisioning is feature-gated (`CONFIG_FEA_BLE_PROVISIONING`); the
+> default builds use the SoftAP scheme above. Credentials are persisted in
+> NVS and survive reboots and firmware updates.
+
 ## Firmware downloads (ESP Launchpad / GitHub Pages)
 
 CI (`.github/workflows/deploy-s31-launchpad.yml`) builds the coreboard
